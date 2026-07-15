@@ -11,6 +11,7 @@ from .analyze import analyze_project
 from .inspect_media import inspect_project
 from .project import init_project
 from .proposal import approve_proposal, load_project_context, validate_proposal
+from .timeline import compile_timeline
 from .tooling import doctor
 
 
@@ -58,6 +59,8 @@ def build_parser() -> argparse.ArgumentParser:
     approve_parser = sub.add_parser("approve")
     approve_parser.add_argument("project", type=Path)
     approve_parser.add_argument("file", type=Path)
+    compile_parser = sub.add_parser("compile")
+    compile_parser.add_argument("project", type=Path)
     return parser
 
 
@@ -140,5 +143,21 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         print(approved_path)
         print(approved["approval_sha256"])
+        return 0
+    if args.command == "compile":
+        try:
+            otio_path, render_path = compile_timeline(args.project)
+        except (
+            OSError,
+            KeyError,
+            TypeError,
+            ValueError,
+            RuntimeError,
+            json.JSONDecodeError,
+        ) as exc:
+            print(f"compile failed: {exc}", file=sys.stderr)
+            return 2
+        print(otio_path)
+        print(render_path)
         return 0
     raise AssertionError(f"unhandled command: {args.command}")

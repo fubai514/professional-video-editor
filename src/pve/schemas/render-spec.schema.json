@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pve.local/schemas/render-spec.schema.json",
+  "title": "Professional Video Editor Deterministic Render Specification",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "proposal_sha256",
+    "inspected_media_sha256",
+    "target",
+    "segments"
+  ],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "proposal_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "inspected_media_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "target": {
+      "type": "object",
+      "required": [
+        "width",
+        "height",
+        "frame_rate",
+        "codec",
+        "encoder",
+        "output_path"
+      ],
+      "properties": {
+        "width": {"type": "integer", "minimum": 1},
+        "height": {"type": "integer", "minimum": 1},
+        "frame_rate": {"type": "number", "exclusiveMinimum": 0},
+        "codec": {"type": "string", "minLength": 1},
+        "encoder": {"type": "string", "minLength": 1},
+        "output_path": {"type": "string", "minLength": 1}
+      },
+      "additionalProperties": false
+    },
+    "segments": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "source_id",
+          "source_url",
+          "source_range",
+          "output_range",
+          "transition",
+          "video_transforms",
+          "audio_gain",
+          "caption_source"
+        ],
+        "properties": {
+          "source_id": {"type": "string", "minLength": 1},
+          "source_url": {"type": "string", "minLength": 1},
+          "source_range": {"$ref": "#/$defs/timeRange"},
+          "output_range": {"$ref": "#/$defs/timeRange"},
+          "transition": {
+            "oneOf": [
+              {"type": "null"},
+              {
+                "type": "object",
+                "required": ["name", "duration"],
+                "properties": {
+                  "name": {"type": "string", "minLength": 1},
+                  "duration": {"type": "number", "exclusiveMinimum": 0}
+                },
+                "additionalProperties": false
+              }
+            ]
+          },
+          "video_transforms": {
+            "type": "array",
+            "items": {"type": "object"}
+          },
+          "audio_gain": {"type": "number"},
+          "caption_source": {
+            "type": ["string", "null"],
+            "minLength": 1
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "$defs": {
+    "timeRange": {
+      "type": "object",
+      "required": ["start", "duration"],
+      "properties": {
+        "start": {"type": "number", "minimum": 0},
+        "duration": {"type": "number", "exclusiveMinimum": 0}
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}
