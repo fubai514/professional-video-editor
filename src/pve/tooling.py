@@ -38,7 +38,10 @@ def _version(executable: str, args: list[str]) -> dict[str, str | bool]:
     if resolved is None:
         return {"available": False, "path": "", "version": ""}
 
-    result = run_tool([resolved, *args])
+    try:
+        result = run_tool([resolved, *args])
+    except OSError:
+        return {"available": False, "path": resolved, "version": ""}
     first_line = next(iter((result.stdout or result.stderr).splitlines()), "")
     return {
         "available": result.returncode == 0,

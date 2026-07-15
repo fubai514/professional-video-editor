@@ -3,10 +3,31 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import sys
 
 from . import __version__
 from .project import init_project
 from .tooling import doctor
+
+
+def _required_tool_ready(name: str, status: dict[str, str | bool]) -> bool:
+    version_fields = str(status["version"]).split(maxsplit=3)
+    return status["available"] is True and version_fields[:3] == [
+        name,
+        "version",
+        "8.1.2",
+    ]
+
+
+def _write_json(value: dict[str, dict[str, str | bool]]) -> None:
+    payload = f"{json.dumps(value, ensure_ascii=False)}\n".encode("utf-8")
+    binary_stdout = getattr(sys.stdout, "buffer", None)
+    if binary_stdout is None:
+        sys.stdout.write(payload.decode("utf-8"))
+        return
+    sys.stdout.flush()
+    binary_stdout.write(payload)
+    binary_stdout.flush()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -32,10 +53,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "doctor":
         result = doctor()
-        print(json.dumps(result, ensure_ascii=False))
+        _write_json(result)
         required_tools_ready = all(
-            result[name]["available"] is True
-            and "8.1.2" in str(result[name]["version"])
+            _required_tool_ready(name, result[name])
             for name in ("ffmpeg", "ffprobe")
         )
         return 0 if required_tools_ready else 2

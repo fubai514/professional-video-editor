@@ -1,5 +1,7 @@
+import io
 import json
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -101,3 +103,132 @@ def test_doctor_json_fails_when_a_required_tool_is_missing_or_wrong_version(
     output = json.loads(capsys.readouterr().out)
     assert returncode == 2
     assert output["ffmpeg"]["available"] is (ffmpeg_path is not None)
+
+
+@pytest.mark.parametrize(
+    ("required_tool", "near_collision"),
+    [
+        ("ffmpeg", "8.1.20"),
+        ("ffprobe", "18.1.2"),
+    ],
+)
+def test_doctor_json_rejects_required_version_near_collisions(
+    required_tool,
+    near_collision,
+    capsys,
+):
+    from pve.cli import main
+
+    paths = {
+        "ffmpeg": "C:/tools/ffmpeg.exe",
+        "ffprobe": "C:/tools/ffprobe.exe",
+        "nvidia-smi": None,
+        "auto-editor": None,
+    }
+
+    def completed(args, **_kwargs):
+        executable = Path(args[0]).stem
+        version = near_collision if executable == required_tool else "8.1.2"
+        return SimpleNamespace(
+            returncode=0,
+            stdout=f"{executable} version {version} full build\n",
+            stderr="",
+        )
+
+    with (
+        patch("pve.tooling.shutil.which", side_effect=paths.get),
+        patch("pve.tooling.subprocess.run", side_effect=completed),
+    ):
+        returncode = main(["doctor", "--json"])
+
+    assert returncode == 2
+    assert json.loads(capsys.readouterr().out)[required_tool]["available"] is True
+
+
+def test_doctor_json_writes_utf8_bytes_through_legacy_encoded_stdout(monkeypatch):
+    from pve.cli import main
+
+    paths = {
+        "ffmpeg": "C:/tools/ffmpeg.exe",
+        "ffprobe": "C:/tools/ffprobe.exe",
+        "nvidia-smi": None,
+        "auto-editor": None,
+    }
+
+    def completed(args, **_kwargs):
+        executable = Path(args[0]).stem
+        return SimpleNamespace(
+            returncode=0,
+            stdout=f"{executable} version 8.1.2 full build 素材\n",
+            stderr="",
+        )
+
+    encoded_output = io.BytesIO()
+    legacy_stdout = io.TextIOWrapper(encoded_output, encoding="cp1252", errors="strict")
+    monkeypatch.setattr(sys, "stdout", legacy_stdout)
+
+    with (
+        patch("pve.tooling.shutil.which", side_effect=paths.get),
+        patch("pve.tooling.subprocess.run", side_effect=completed),
+    ):
+        returncode = main(["doctor", "--json"])
+
+    legacy_stdout.flush()
+    raw_output = encoded_output.getvalue()
+    assert returncode == 0
+    assert "素材".encode("utf-8") in raw_output
+    assert json.loads(raw_output.decode("utf-8"))["ffprobe"]["version"].endswith(
+        "素材"
+    )
+
+
+@pytest.mark.parametrize(
+    ("failure_mode", "expected_version"),
+    [
+        ("spawn-error", ""),
+        ("nonzero", "driver unavailable"),
+    ],
+)
+def test_doctor_json_keeps_required_success_when_optional_tool_fails(
+    failure_mode,
+    expected_version,
+    capsys,
+):
+    from pve.cli import main
+
+    paths = {
+        "ffmpeg": "C:/tools/ffmpeg.exe",
+        "ffprobe": "C:/tools/ffprobe.exe",
+        "nvidia-smi": "C:/tools/nvidia-smi.exe",
+        "auto-editor": None,
+    }
+
+    def completed(args, **_kwargs):
+        executable = Path(args[0]).stem
+        if executable in {"ffmpeg", "ffprobe"}:
+            return SimpleNamespace(
+                returncode=0,
+                stdout=f"{executable} version 8.1.2 full build\n",
+                stderr="",
+            )
+        if failure_mode == "spawn-error":
+            raise OSError("not a valid Win32 application")
+        return SimpleNamespace(
+            returncode=1,
+            stdout="",
+            stderr="driver unavailable\nmore details\n",
+        )
+
+    with (
+        patch("pve.tooling.shutil.which", side_effect=paths.get),
+        patch("pve.tooling.subprocess.run", side_effect=completed),
+    ):
+        returncode = main(["doctor", "--json"])
+
+    output = json.loads(capsys.readouterr().out)
+    assert returncode == 0
+    assert output["nvidia-smi"] == {
+        "available": False,
+        "path": "C:/tools/nvidia-smi.exe",
+        "version": expected_version,
+    }
