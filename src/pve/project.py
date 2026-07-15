@@ -31,6 +31,7 @@ def init_project(project_dir: Path, sources: list[Path]) -> ProjectManifest:
         project_id=str(uuid4()),
         created_at=datetime.now(timezone.utc).isoformat(),
         sources=records,
+        tool_versions={"ffmpeg": "pending", "ffprobe": "pending"},
     )
     write_json(project_dir / "manifest.json", manifest.to_dict())
     return manifest

@@ -1,8 +1,9 @@
 import json
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
-from jsonschema import validate
+from jsonschema import ValidationError, validate
 
 
 def test_init_project_hashes_source_without_modifying_it(tmp_path: Path):
@@ -48,6 +49,44 @@ def test_stage_is_current_requires_matching_inputs_and_existing_outputs(tmp_path
     assert not stage_is_current(project_dir, "analysis", {"source": "changed"})
 
 
+def test_write_json_preserves_target_and_cleans_temp_on_serialization_failure(
+    tmp_path: Path,
+):
+    from pve.atomic import write_json
+
+    target = tmp_path / "manifest.json"
+    original = b'{"state":"original"}\n'
+    target.write_bytes(original)
+
+    with pytest.raises(TypeError):
+        write_json(target, {"unsupported": object()})
+
+    assert target.read_bytes() == original
+    assert list(tmp_path.glob(f".{target.name}.*")) == []
+
+
+def test_write_json_preserves_target_and_cleans_temp_on_replace_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import pve.atomic
+
+    target = tmp_path / "manifest.json"
+    original = b'{"state":"original"}\n'
+    target.write_bytes(original)
+
+    def fail_replace(source, destination):
+        raise OSError("injected replace failure")
+
+    monkeypatch.setattr(pve.atomic.os, "replace", fail_replace)
+
+    with pytest.raises(OSError, match="injected replace failure"):
+        pve.atomic.write_json(target, {"state": "new"})
+
+    assert target.read_bytes() == original
+    assert list(tmp_path.glob(f".{target.name}.*")) == []
+
+
 def test_manifest_round_trips_and_validates_against_schema(tmp_path: Path):
     from pve.models import ProjectManifest
     from pve.project import init_project
@@ -63,5 +102,45 @@ def test_manifest_round_trips_and_validates_against_schema(tmp_path: Path):
 
     validate(instance=persisted, schema=schema)
     assert ProjectManifest.from_dict(persisted) == manifest
-    assert persisted["tool_versions"] == {}
+    assert persisted["tool_versions"] == {
+        "ffmpeg": "pending",
+        "ffprobe": "pending",
+    }
     assert persisted["artifacts"] == {}
+
+
+@pytest.mark.parametrize("object_name", ["root", "source"])
+def test_manifest_schema_rejects_undeclared_fields(tmp_path: Path, object_name: str):
+    from pve.project import init_project
+
+    source = tmp_path / "source.mov"
+    source.write_bytes(b"frames")
+    project_dir = tmp_path / "project"
+    init_project(project_dir, [source])
+    persisted = json.loads((project_dir / "manifest.json").read_text(encoding="utf-8"))
+    schema_path = Path(__file__).parents[1] / "schemas" / "manifest.schema.json"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    invalid = deepcopy(persisted)
+    target = invalid if object_name == "root" else invalid["sources"][0]
+    target["undeclared"] = "not allowed"
+
+    with pytest.raises(ValidationError):
+        validate(instance=invalid, schema=schema)
+
+
+@pytest.mark.parametrize("field", ["tool_versions", "artifacts"])
+def test_manifest_schema_rejects_non_string_map_values(tmp_path: Path, field: str):
+    from pve.project import init_project
+
+    source = tmp_path / "source.mov"
+    source.write_bytes(b"frames")
+    project_dir = tmp_path / "project"
+    init_project(project_dir, [source])
+    persisted = json.loads((project_dir / "manifest.json").read_text(encoding="utf-8"))
+    schema_path = Path(__file__).parents[1] / "schemas" / "manifest.schema.json"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    invalid = deepcopy(persisted)
+    invalid[field]["invalid"] = 123
+
+    with pytest.raises(ValidationError):
+        validate(instance=invalid, schema=schema)
