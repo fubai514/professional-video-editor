@@ -265,3 +265,53 @@ def test_doctor_json_keeps_required_success_when_optional_tool_fails(
         "path": "C:/tools/nvidia-smi.exe",
         "version": expected_version,
     }
+
+
+def test_inspect_cli_prints_concise_source_table(tmp_path: Path, capsys, monkeypatch):
+    from pve.cli import main
+
+    project = tmp_path / "project"
+    project.mkdir()
+    summary = SimpleNamespace(
+        reused=False,
+        sources=(
+            SimpleNamespace(
+                source_id="source-001",
+                codec="h264",
+                resolution="1920x1080",
+                proxy_required=False,
+                proxy_reasons=(),
+            ),
+        ),
+    )
+    monkeypatch.setattr("pve.cli.inspect_project", lambda *_args, **_kwargs: summary)
+
+    assert main(["inspect", str(project)]) == 0
+    output = capsys.readouterr()
+    assert "source-001" in output.out
+    assert "h264" in output.out
+    assert "1920x1080" in output.out
+    assert "proxy: no" in output.out
+    assert output.err == ""
+
+
+def test_inspect_cli_passes_create_proxies_and_reports_failure(
+    tmp_path: Path, capsys, monkeypatch
+):
+    from pve.cli import main
+
+    project = tmp_path / "project"
+    project.mkdir()
+    observed: list[tuple[Path, bool]] = []
+
+    def fail(project_dir, *, create_proxies):
+        observed.append((project_dir, create_proxies))
+        raise RuntimeError("requires ffmpeg and ffprobe 8.1.2")
+
+    monkeypatch.setattr("pve.cli.inspect_project", fail)
+
+    assert main(["inspect", str(project), "--create-proxies"]) == 2
+    output = capsys.readouterr()
+    assert observed == [(project, True)]
+    assert output.out == ""
+    assert "inspect failed: requires ffmpeg and ffprobe 8.1.2" in output.err

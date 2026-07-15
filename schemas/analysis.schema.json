@@ -1,0 +1,85 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pve.local/schemas/analysis.schema.json",
+  "title": "Professional Video Editor Media Analysis",
+  "type": "object",
+  "required": ["schema_version", "sources"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "sources": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["source_id", "source_path", "sha256", "probe", "proxy"],
+        "properties": {
+          "source_id": {"type": "string"},
+          "source_path": {"type": "string"},
+          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "probe": {
+            "type": "object",
+            "required": ["path", "duration_seconds", "video", "audio", "chapters"],
+            "properties": {
+              "path": {"type": "string"},
+              "duration_seconds": {"type": ["number", "null"]},
+              "video": {
+                "oneOf": [
+                  {"type": "null"},
+                  {
+                    "type": "object",
+                    "required": ["index", "codec_name", "width", "height", "real_frame_rate", "average_frame_rate", "variable_frame_rate"],
+                    "properties": {
+                      "index": {"type": "integer"},
+                      "codec_name": {"type": "string"},
+                      "width": {"type": "integer"},
+                      "height": {"type": "integer"},
+                      "real_frame_rate": {"type": "number"},
+                      "average_frame_rate": {"type": "number"},
+                      "variable_frame_rate": {"type": "boolean"}
+                    },
+                    "additionalProperties": false
+                  }
+                ]
+              },
+              "audio": {
+                "oneOf": [
+                  {"type": "null"},
+                  {
+                    "type": "object",
+                    "required": ["index", "codec_name", "channels", "sample_rate"],
+                    "properties": {
+                      "index": {"type": "integer"},
+                      "codec_name": {"type": "string"},
+                      "channels": {"type": "integer"},
+                      "sample_rate": {"type": "integer"}
+                    },
+                    "additionalProperties": false
+                  }
+                ]
+              },
+              "chapters": {"type": "array", "items": {"type": "object"}}
+            },
+            "additionalProperties": false
+          },
+          "proxy": {
+            "type": "object",
+            "required": ["required", "reasons", "path", "created"],
+            "properties": {
+              "required": {"type": "boolean"},
+              "reasons": {
+                "type": "array",
+                "items": {
+                  "enum": ["variable-frame-rate", "unsupported-preview-codec", "resolution-above-4k", "unreliable-duration"]
+                }
+              },
+              "path": {"type": ["string", "null"]},
+              "created": {"type": "boolean"}
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}

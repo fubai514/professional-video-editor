@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
+from .inspect_media import inspect_project
 from .project import init_project
 from .tooling import doctor
 
@@ -39,6 +40,9 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("sources", nargs="+", type=Path)
     doctor_parser = sub.add_parser("doctor")
     doctor_parser.add_argument("--json", action="store_true", required=True)
+    inspect_parser = sub.add_parser("inspect")
+    inspect_parser.add_argument("project", type=Path)
+    inspect_parser.add_argument("--create-proxies", action="store_true")
     return parser
 
 
@@ -59,4 +63,26 @@ def main(argv: list[str] | None = None) -> int:
             for name in ("ffmpeg", "ffprobe")
         )
         return 0 if required_tools_ready else 2
+    if args.command == "inspect":
+        try:
+            summary = inspect_project(
+                args.project,
+                create_proxies=args.create_proxies,
+            )
+        except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
+            print(f"inspect failed: {exc}", file=sys.stderr)
+            return 2
+        print("SOURCE CODEC RESOLUTION PROXY")
+        for source in summary.sources:
+            proxy = (
+                f"yes ({','.join(source.proxy_reasons)})"
+                if source.proxy_required
+                else "no"
+            )
+            print(
+                f"{source.source_id} {source.codec} {source.resolution} proxy: {proxy}"
+            )
+        if summary.reused:
+            print("inspect stage reused")
+        return 0
     raise AssertionError(f"unhandled command: {args.command}")
