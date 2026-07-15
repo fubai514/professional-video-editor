@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
+from .analyze import analyze_project
 from .inspect_media import inspect_project
 from .project import init_project
 from .tooling import doctor
@@ -43,6 +44,13 @@ def build_parser() -> argparse.ArgumentParser:
     inspect_parser = sub.add_parser("inspect")
     inspect_parser.add_argument("project", type=Path)
     inspect_parser.add_argument("--create-proxies", action="store_true")
+    analyze_parser = sub.add_parser("analyze")
+    analyze_parser.add_argument("project", type=Path)
+    analyze_parser.add_argument("--model", default="large-v3")
+    analyze_parser.add_argument(
+        "--device", choices=("auto", "cuda", "cpu"), default="auto"
+    )
+    analyze_parser.add_argument("--force", action="store_true")
     return parser
 
 
@@ -85,4 +93,21 @@ def main(argv: list[str] | None = None) -> int:
         if summary.reused:
             print("inspect stage reused")
         return 0
+    if args.command == "analyze":
+        try:
+            output_path = analyze_project(
+                args.project,
+                args.model,
+                args.device,
+                force=args.force,
+            )
+            analysis = json.loads(output_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
+            print(f"analyze failed: {exc}", file=sys.stderr)
+            return 2
+        summary = analysis["summary"]
+        for status in ("completed", "reused", "failed"):
+            source_ids = summary[status]
+            print(f"{status}: {', '.join(source_ids) if source_ids else 'none'}")
+        return 2 if summary["failed"] else 0
     raise AssertionError(f"unhandled command: {args.command}")
