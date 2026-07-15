@@ -290,6 +290,84 @@ def test_schema_requires_export_name_and_format():
     assert any("'format' is a required property" in message for message in messages)
 
 
+def test_schema_accepts_closed_structured_segment_effects():
+    proposal = _proposal_module()
+    value = _valid_proposal()
+    value["segments"][0].update(
+        {
+            "transition": {"name": "dissolve", "duration": 0.5},
+            "video_transforms": [
+                {"name": "scale", "width": 1280, "height": 720}
+            ],
+            "audio_gain": -3.5,
+            "caption_source": "C:/字幕/中文.srt",
+        }
+    )
+
+    assert proposal.validate_proposal(
+        value, _manifest(), {"source-001": 10.0, "source-002": 8.0}
+    ) == []
+
+
+def test_schema_rejects_unknown_structured_effect_fields():
+    proposal = _proposal_module()
+    value = _valid_proposal()
+    value["segments"][0]["video_transforms"] = [
+        {
+            "name": "scale",
+            "width": 1280,
+            "height": 720,
+            "shell_filter": "unapproved",
+        }
+    ]
+
+    errors = proposal.validate_proposal(
+        value, _manifest(), {"source-001": 10.0, "source-002": 8.0}
+    )
+
+    assert any("shell_filter" in error and "unexpected" in error for error in errors)
+
+
+@pytest.mark.parametrize(
+    ("field", "invalid", "message"),
+    [
+        ("transition", math.nan, "transition.duration must be finite and positive"),
+        ("transition", math.inf, "transition.duration must be finite and positive"),
+        ("transition", 0.0, "transition.duration must be finite and positive"),
+        ("audio_gain", math.nan, "audio_gain must be finite"),
+        ("audio_gain", -math.inf, "audio_gain must be finite"),
+        ("transform_width", math.nan, "video_transforms[0].width must be finite"),
+        ("transform_height", math.inf, "video_transforms[0].height must be finite"),
+    ],
+)
+def test_validate_proposal_rejects_nonfinite_structured_effect_numbers(
+    field: str, invalid: float, message: str
+):
+    proposal = _proposal_module()
+    value = _valid_proposal()
+    if field == "transition":
+        value["segments"][0]["transition"] = {
+            "name": "dissolve",
+            "duration": invalid,
+        }
+    elif field == "audio_gain":
+        value["segments"][0]["audio_gain"] = invalid
+    else:
+        value["segments"][0]["video_transforms"] = [
+            {
+                "name": "scale",
+                "width": invalid if field == "transform_width" else 1280,
+                "height": invalid if field == "transform_height" else 720,
+            }
+        ]
+
+    errors = proposal.validate_proposal(
+        value, _manifest(), {"source-001": 10.0, "source-002": 8.0}
+    )
+
+    assert f"segments[0].{message}" in errors
+
+
 def test_approve_creates_hashed_copy_without_modifying_input(tmp_path: Path):
     proposal = _proposal_module()
     project = tmp_path / "project"

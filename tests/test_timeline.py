@@ -239,6 +239,57 @@ def test_ffmpeg_effects_are_preserved_in_clip_metadata_and_render_spec(
     assert render_effects["caption_source"] == "C:/字幕/中文.srt"
 
 
+def test_structured_editing_fields_pass_through_real_approval_gate(
+    tmp_path: Path,
+):
+    timeline = _timeline_module()
+    import opentimelineio as otio
+    from pve.proposal import approve_proposal
+
+    project = tmp_path / "真实批准 项目"
+    draft = _write_approved_project(project)
+    (project / "timeline" / "proposal-approved.json").unlink()
+    draft["status"] = "draft"
+    draft.pop("approved_at")
+    draft.pop("approval_sha256")
+    draft["segments"][0].update(
+        {
+            "transition": {"name": "dissolve", "duration": 1.0},
+            "video_transforms": [
+                {"name": "scale", "width": 1280, "height": 720}
+            ],
+            "audio_gain": -3.5,
+            "caption_source": "C:/字幕/中文.srt",
+        }
+    )
+    draft_path = tmp_path / "结构化 草案.json"
+    draft_path.write_text(json.dumps(draft), encoding="utf-8")
+
+    approve_proposal(project, draft_path)
+    otio_path, render_path = timeline.compile_timeline(project)
+    compiled = otio.adapters.read_from_file(str(otio_path))
+    transitions = compiled.find_children(
+        descended_from_type=otio.schema.Transition
+    )
+    effects = compiled.find_clips()[0].metadata["pve"]["effects"]
+    render = json.loads(render_path.read_text(encoding="utf-8"))
+
+    assert len(transitions) == 1
+    assert transitions[0].duration().to_seconds() == pytest.approx(1.0)
+    assert effects["audio_gain"] == -3.5
+    assert effects["caption_source"] == "C:/字幕/中文.srt"
+    assert dict(effects["video_transforms"][0]) == {
+        "name": "scale",
+        "width": 1280,
+        "height": 720,
+    }
+    assert render["segments"][0]["transition"] == {
+        "name": "dissolve",
+        "duration": 1.0,
+    }
+    assert render["segments"][0]["audio_gain"] == -3.5
+
+
 def test_compile_binds_stage_to_proposal_and_inspected_media_hashes(tmp_path: Path):
     timeline = _timeline_module()
     project = tmp_path / "project"

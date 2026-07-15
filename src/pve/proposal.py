@@ -84,6 +84,38 @@ def _indexed_segment_errors(
     return errors
 
 
+def _structured_effect_errors(
+    segments: list[tuple[int, dict[str, object]]],
+) -> list[str]:
+    errors: list[str] = []
+    for segment_index, segment in segments:
+        transition = segment.get("transition")
+        if isinstance(transition, dict):
+            duration = transition.get("duration")
+            if not (_finite_number(duration) and float(duration) > 0):
+                errors.append(
+                    f"segments[{segment_index}].transition.duration must be "
+                    "finite and positive"
+                )
+
+        if "audio_gain" in segment and not _finite_number(segment["audio_gain"]):
+            errors.append(f"segments[{segment_index}].audio_gain must be finite")
+
+        transforms = segment.get("video_transforms")
+        if not isinstance(transforms, list):
+            continue
+        for transform_index, transform in enumerate(transforms):
+            if not isinstance(transform, dict):
+                continue
+            for field in ("width", "height"):
+                if field in transform and not _finite_number(transform[field]):
+                    errors.append(
+                        f"segments[{segment_index}].video_transforms"
+                        f"[{transform_index}].{field} must be finite"
+                    )
+    return errors
+
+
 def _schema_errors(value: object) -> list[str]:
     validator = Draft202012Validator(_schema(), format_checker=FormatChecker())
     errors: list[str] = []
@@ -142,6 +174,7 @@ def validate_proposal(
         if isinstance(item, dict)
     ]
     errors.extend(_indexed_segment_errors(indexed_segments, durations))
+    errors.extend(_structured_effect_errors(indexed_segments))
 
     manifest_ids = {source.source_id for source in manifest.sources}
     for index, segment in indexed_segments:

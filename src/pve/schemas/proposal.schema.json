@@ -43,7 +43,31 @@
           "source_out": {"type": "number", "exclusiveMinimum": 0},
           "track": {"type": "string", "minLength": 1},
           "destination_order": {"type": "integer", "minimum": 0},
-          "reason": {"type": "string", "minLength": 1}
+          "reason": {"type": "string", "minLength": 1},
+          "transition": {
+            "type": "object",
+            "required": ["name", "duration"],
+            "properties": {
+              "name": {"const": "dissolve"},
+              "duration": {"type": "number", "exclusiveMinimum": 0}
+            },
+            "additionalProperties": false
+          },
+          "video_transforms": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["name", "width", "height"],
+              "properties": {
+                "name": {"const": "scale"},
+                "width": {"type": "integer", "minimum": 1},
+                "height": {"type": "integer", "minimum": 1}
+              },
+              "additionalProperties": false
+            }
+          },
+          "audio_gain": {"type": "number"},
+          "caption_source": {"type": "string", "minLength": 1}
         },
         "additionalProperties": false
       }
