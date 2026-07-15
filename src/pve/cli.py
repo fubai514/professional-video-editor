@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
+import re
 import sys
+from pathlib import Path
 
 from . import __version__
 from .project import init_project
@@ -11,12 +12,11 @@ from .tooling import doctor
 
 
 def _required_tool_ready(name: str, status: dict[str, str | bool]) -> bool:
-    version_fields = str(status["version"]).split(maxsplit=3)
-    return status["available"] is True and version_fields[:3] == [
-        name,
-        "version",
-        "8.1.2",
-    ]
+    version_prefix = rf"^{re.escape(name)} version 8\.1\.2(?!\d)"
+    return status["available"] is True and re.match(
+        version_prefix,
+        str(status["version"]),
+    ) is not None
 
 
 def _write_json(value: dict[str, dict[str, str | bool]]) -> None:

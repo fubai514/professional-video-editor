@@ -65,6 +65,39 @@ def test_doctor_json_succeeds_with_exact_required_versions_and_missing_optionals
     )
 
 
+def test_doctor_json_accepts_required_versions_with_build_suffixes(capsys):
+    from pve.cli import main
+
+    paths = {
+        "ffmpeg": "C:/tools/ffmpeg.exe",
+        "ffprobe": "C:/tools/ffprobe.exe",
+        "nvidia-smi": None,
+        "auto-editor": None,
+    }
+
+    def completed(args, **_kwargs):
+        executable = Path(args[0]).stem
+        return SimpleNamespace(
+            returncode=0,
+            stdout=(
+                f"{executable} version 8.1.2-full_build-www.gyan.dev\n"
+                "configuration details\n"
+            ),
+            stderr="",
+        )
+
+    with (
+        patch("pve.tooling.shutil.which", side_effect=paths.get),
+        patch("pve.tooling.subprocess.run", side_effect=completed),
+    ):
+        returncode = main(["doctor", "--json"])
+
+    output = json.loads(capsys.readouterr().out)
+    assert returncode == 0
+    assert output["ffmpeg"]["version"].endswith("-full_build-www.gyan.dev")
+    assert output["ffprobe"]["version"].endswith("-full_build-www.gyan.dev")
+
+
 @pytest.mark.parametrize(
     ("ffmpeg_path", "ffmpeg_version"),
     [
