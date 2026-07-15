@@ -1,0 +1,18 @@
+{
+  "name": "professional-video-editor",
+  "version": "0.1.0",
+  "description": "Professional Video Editor plugin",
+  "author": {
+    "name": "Local developer"
+  },
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Professional Video Editor",
+    "shortDescription": "Use Professional Video Editor in Codex.",
+    "longDescription": "Professional Video Editor adds a local Codex plugin scaffold.",
+    "developerName": "Local developer",
+    "category": "Productivity",
+    "capabilities": [],
+    "defaultPrompt": "Help me use Professional Video Editor."
+  }
+}

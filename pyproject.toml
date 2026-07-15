@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=75,<76"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "professional-video-editor"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "faster-whisper==1.2.1",
+  "scenedetect[opencv]==0.7",
+  "OpenTimelineIO==0.18.1",
+  "moviepy==2.2.1",
+  "auto-editor==29.3.1",
+  "jsonschema==4.25.1",
+]
+
+[project.optional-dependencies]
+test = ["pytest==8.4.1"]
+
+[project.scripts]
+pve = "pve.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
