@@ -57,6 +57,14 @@ class FFmpegAnalysisError(RuntimeError):
         self.raw_logs = raw_logs
 
 
+class TranscriptionFallbackError(RuntimeError):
+    def __init__(self, attempt_errors: list[dict[str, str]]):
+        super().__init__(
+            "local transcription failed after CUDA and CPU fallback attempts"
+        )
+        self.attempt_errors = attempt_errors
+
+
 def parse_silencedetect(log: str) -> list[dict[str, float]]:
     intervals: list[dict[str, float]] = []
     pending_start: float | None = None
@@ -324,16 +332,26 @@ def transcribe(path: Path, model_name: str, device: str) -> dict[str, object]:
                 "message": str(exc),
             }
         )
-    fallback_model = model_class("medium", device="cpu", compute_type="int8")
-    return _normalized_transcript(
-        fallback_model,
-        path,
-        requested_model=model_name,
-        actual_model="medium",
-        device="cpu",
-        compute_type="int8",
-        device_errors=device_errors,
-    )
+    try:
+        fallback_model = model_class("medium", device="cpu", compute_type="int8")
+        return _normalized_transcript(
+            fallback_model,
+            path,
+            requested_model=model_name,
+            actual_model="medium",
+            device="cpu",
+            compute_type="int8",
+            device_errors=device_errors,
+        )
+    except Exception as exc:
+        fallback_error = {
+            "device": "cpu",
+            "error_type": type(exc).__name__,
+            "message": str(exc),
+        }
+        raise TranscriptionFallbackError(
+            [*device_errors, fallback_error]
+        ) from exc
 
 
 def _configuration(model_name: str, device: str) -> dict[str, object]:
@@ -448,6 +466,8 @@ def analyze_project(
             aggregate_sources.append({**reused, "status": "reused"})
             summary["reused"].append(source.source_id)
             continue
+        stage_path = analysis_dir / "stages" / f"{source.source_id}.json"
+        stage_path.unlink(missing_ok=True)
 
         current_analyzer = "ffmpeg"
         raw_logs: dict[str, str] = {}
@@ -486,6 +506,19 @@ def analyze_project(
                 raw_logs = exc.raw_logs
             if raw_logs:
                 _write_raw_logs(project_dir, source.source_id, raw_logs)
+            if isinstance(exc, TranscriptionFallbackError):
+                errors = [
+                    {"analyzer": current_analyzer, **item}
+                    for item in exc.attempt_errors
+                ]
+            else:
+                errors = [
+                    {
+                        "analyzer": current_analyzer,
+                        "error_type": type(exc).__name__,
+                        "message": str(exc),
+                    }
+                ]
             aggregate_sources.append(
                 {
                     "schema_version": "1.0",
@@ -494,13 +527,7 @@ def analyze_project(
                     "source_sha256": source.sha256,
                     "config_sha256": configuration_hash,
                     "status": "failed",
-                    "errors": [
-                        {
-                            "analyzer": current_analyzer,
-                            "error_type": type(exc).__name__,
-                            "message": str(exc),
-                        }
-                    ],
+                    "errors": errors,
                 }
             )
             summary["failed"].append(source.source_id)

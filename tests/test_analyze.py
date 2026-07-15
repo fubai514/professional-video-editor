@@ -619,3 +619,140 @@ def test_analyze_cli_reports_failed_sources_and_fatal_errors(
     second = capsys.readouterr()
     assert second.out == ""
     assert "analyze failed: media analysis does not exist" in second.err
+
+
+def test_force_failure_invalidates_old_stage_and_next_normal_run_retries(
+    tmp_path: Path, monkeypatch
+):
+    analyze = _analyze_module()
+    project, _manifest = _inspected_project(tmp_path)
+    calls: list[str] = []
+    scene_attempt = 0
+
+    def ffmpeg(_path):
+        calls.append("ffmpeg")
+        return {
+            "silence": [],
+            "black_frames": [],
+            "freezes": [],
+            "loudness": {},
+            "raw_logs": {"silence": "s", "visual": "v", "loudness": "l"},
+        }
+
+    def scenes(_path):
+        nonlocal scene_attempt
+        scene_attempt += 1
+        calls.append("scenes")
+        if scene_attempt == 2:
+            raise RuntimeError("forced scene failure")
+        return []
+
+    def transcript(_path, _model, _device):
+        calls.append("transcript")
+        return {"segments": [], "device_errors": []}
+
+    monkeypatch.setattr(analyze, "analyze_ffmpeg", ffmpeg)
+    monkeypatch.setattr(analyze, "detect_scenes", scenes)
+    monkeypatch.setattr(analyze, "transcribe", transcript)
+
+    first = json.loads(analyze.analyze_project(project).read_text("utf-8"))
+    stage_path = project / "analysis" / "stages" / "source-001.json"
+    assert first["summary"]["completed"] == ["source-001"]
+    assert stage_path.exists()
+
+    forced = json.loads(
+        analyze.analyze_project(project, force=True).read_text("utf-8")
+    )
+    assert forced["summary"]["failed"] == ["source-001"]
+    assert not stage_path.exists()
+
+    retried = json.loads(analyze.analyze_project(project).read_text("utf-8"))
+    assert retried["summary"] == {
+        "completed": ["source-001"],
+        "reused": [],
+        "failed": [],
+    }
+    assert calls == [
+        "ffmpeg",
+        "scenes",
+        "transcript",
+        "ffmpeg",
+        "scenes",
+        "ffmpeg",
+        "scenes",
+        "transcript",
+    ]
+
+
+def test_failed_cpu_fallback_persists_gpu_and_cpu_errors_without_stage(
+    tmp_path: Path, monkeypatch
+):
+    analyze = _analyze_module()
+    initializations: list[tuple[str, str, str]] = []
+
+    class FakeModel:
+        def __init__(self, model_name, *, device, compute_type):
+            initializations.append((model_name, device, compute_type))
+            if device == "cuda":
+                raise RuntimeError("CUDA out of memory")
+            raise RuntimeError("CPU fallback initialization failed")
+
+    monkeypatch.setattr(analyze, "WhisperModel", FakeModel)
+    monkeypatch.setattr(analyze, "_nvidia_available", lambda: True)
+
+    with pytest.raises(analyze.TranscriptionFallbackError) as raised:
+        analyze.transcribe(Path("speech.mov"), "large-v3", "cuda")
+
+    assert initializations == [
+        ("large-v3", "cuda", "float16"),
+        ("medium", "cpu", "int8"),
+    ]
+    assert raised.value.attempt_errors == [
+        {
+            "device": "cuda",
+            "error_type": "RuntimeError",
+            "message": "CUDA out of memory",
+        },
+        {
+            "device": "cpu",
+            "error_type": "RuntimeError",
+            "message": "CPU fallback initialization failed",
+        },
+    ]
+
+    project, _manifest = _inspected_project(tmp_path)
+    monkeypatch.setattr(
+        analyze,
+        "analyze_ffmpeg",
+        lambda _path: {
+            "silence": [],
+            "black_frames": [],
+            "freezes": [],
+            "loudness": {},
+            "raw_logs": {"silence": "s", "visual": "v", "loudness": "l"},
+        },
+    )
+    monkeypatch.setattr(analyze, "detect_scenes", lambda _path: [])
+
+    def fail_transcript(*_args):
+        raise raised.value
+
+    monkeypatch.setattr(analyze, "transcribe", fail_transcript)
+
+    result = json.loads(analyze.analyze_project(project).read_text("utf-8"))
+
+    assert result["sources"][0]["errors"] == [
+        {
+            "analyzer": "transcript",
+            "device": "cuda",
+            "error_type": "RuntimeError",
+            "message": "CUDA out of memory",
+        },
+        {
+            "analyzer": "transcript",
+            "device": "cpu",
+            "error_type": "RuntimeError",
+            "message": "CPU fallback initialization failed",
+        },
+    ]
+    assert not (project / "analysis" / "stages" / "source-001.json").exists()
