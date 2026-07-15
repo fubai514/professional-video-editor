@@ -11,6 +11,7 @@ from .analyze import analyze_project
 from .inspect_media import inspect_project
 from .project import init_project
 from .proposal import approve_proposal, load_project_context, validate_proposal
+from .render import render_project
 from .timeline import compile_timeline
 from .tooling import doctor
 
@@ -61,6 +62,9 @@ def build_parser() -> argparse.ArgumentParser:
     approve_parser.add_argument("file", type=Path)
     compile_parser = sub.add_parser("compile")
     compile_parser.add_argument("project", type=Path)
+    render_parser = sub.add_parser("render")
+    render_parser.add_argument("project", type=Path)
+    render_parser.add_argument("--dry-run", action="store_true")
     return parser
 
 
@@ -159,5 +163,23 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         print(otio_path)
         print(render_path)
+        return 0
+    if args.command == "render":
+        try:
+            result = render_project(args.project, dry_run=args.dry_run)
+        except (
+            OSError,
+            KeyError,
+            TypeError,
+            ValueError,
+            RuntimeError,
+            json.JSONDecodeError,
+        ) as exc:
+            print(f"render failed: {exc}", file=sys.stderr)
+            return 2
+        if isinstance(result, list):
+            print(json.dumps(result, ensure_ascii=False))
+        else:
+            print(result)
         return 0
     raise AssertionError(f"unhandled command: {args.command}")

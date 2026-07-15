@@ -214,8 +214,8 @@ def _compile_values(
             "height": 1080,
             "frame_rate": frame_rate,
             "codec": "h264",
-            "encoder": "libx264",
-            "output_path": str((project_dir / "outputs" / "final.mp4").resolve()),
+            "encoder": "auto",
+            "output_path": str((project_dir / "renders" / "final.mp4").resolve()),
         },
         "segments": render_segments,
     }

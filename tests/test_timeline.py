@@ -143,8 +143,8 @@ def test_compile_creates_default_tracks_and_complete_render_spec(tmp_path: Path)
         "height": 1080,
         "frame_rate": pytest.approx(30000 / 1001),
         "codec": "h264",
-        "encoder": "libx264",
-        "output_path": str((project / "outputs" / "final.mp4").resolve()),
+        "encoder": "auto",
+        "output_path": str((project / "renders" / "final.mp4").resolve()),
     }
     assert render["segments"][0] == {
         "source_id": "source-001",
