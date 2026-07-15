@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import hashlib
+from importlib import resources
 import json
 import math
 from pathlib import Path
+import threading
+import zipfile
 
 import pytest
 from jsonschema import Draft202012Validator
@@ -34,6 +38,13 @@ def _manifest() -> ProjectManifest:
             "ffprobe": "ffprobe version 8.1.2 full build",
         },
     )
+
+
+def _proposal_schema() -> dict[str, object]:
+    schema_resource = resources.files("pve").joinpath(
+        "schemas", "proposal.schema.json"
+    )
+    return json.loads(schema_resource.read_text(encoding="utf-8"))
 
 
 def _valid_proposal() -> dict[str, object]:
@@ -211,6 +222,20 @@ def test_validate_proposal_rejects_overlapping_ranges_on_same_source_and_track()
     assert "segments[1] overlaps segments[0] on source-001 track V1" in errors
 
 
+def test_segment_semantic_errors_preserve_original_array_indices():
+    proposal = _proposal_module()
+    value = _valid_proposal()
+    value["segments"] = [value["segments"][0], "not-an-object", value["segments"][1]]
+    value["segments"][2]["source_id"] = "source-999"
+
+    errors = proposal.validate_proposal(
+        value, _manifest(), {"source-001": 10.0, "source-002": 8.0}
+    )
+
+    assert "segments[2].source_id is not in the project manifest" in errors
+    assert "segments[1].source_id is not in the project manifest" not in errors
+
+
 @pytest.mark.parametrize(
     "object_name",
     [
@@ -226,11 +251,7 @@ def test_validate_proposal_rejects_overlapping_ranges_on_same_source_and_track()
 )
 def test_schema_owned_objects_reject_extra_properties(object_name: str):
     _proposal_module()
-    schema = json.loads(
-        (Path(__file__).parents[1] / "schemas" / "proposal.schema.json").read_text(
-            encoding="utf-8"
-        )
-    )
+    schema = _proposal_schema()
     value = _valid_proposal()
     value["cloud_operations"] = [
         {
@@ -253,6 +274,20 @@ def test_schema_owned_objects_reject_extra_properties(object_name: str):
     targets[object_name]["undeclared"] = True
 
     assert list(Draft202012Validator(schema).iter_errors(value))
+
+
+def test_schema_requires_export_name_and_format():
+    _proposal_module()
+    schema = _proposal_schema()
+    value = _valid_proposal()
+    value["exports"] = [{}]
+
+    messages = [
+        error.message for error in Draft202012Validator(schema).iter_errors(value)
+    ]
+
+    assert any("'name' is a required property" in message for message in messages)
+    assert any("'format' is a required property" in message for message in messages)
 
 
 def test_approve_creates_hashed_copy_without_modifying_input(tmp_path: Path):
@@ -295,6 +330,46 @@ def test_approval_copy_is_immutable_when_destination_exists(tmp_path: Path):
         proposal.approve_proposal(project, proposal_path)
 
     assert destination.read_bytes() == b"existing approval"
+
+
+def test_concurrent_approvals_atomically_create_only_one_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    proposal = _proposal_module()
+    project = tmp_path / "project"
+    _write_project(project)
+    proposal_path = tmp_path / "draft.json"
+    proposal_path.write_text(json.dumps(_valid_proposal()), encoding="utf-8")
+    destination = project / "timeline" / "proposal-approved.json"
+    original_exists = Path.exists
+    both_checked = threading.Barrier(2)
+
+    def synchronized_exists(path: Path) -> bool:
+        if path == destination:
+            result = original_exists(path)
+            both_checked.wait(timeout=5)
+            return result
+        return original_exists(path)
+
+    monkeypatch.setattr(Path, "exists", synchronized_exists)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [
+            executor.submit(proposal.approve_proposal, project, proposal_path)
+            for _ in range(2)
+        ]
+    results = []
+    errors = []
+    for future in futures:
+        try:
+            results.append(future.result())
+        except Exception as exc:
+            errors.append(exc)
+
+    assert results == [destination]
+    assert len(errors) == 1
+    assert isinstance(errors[0], FileExistsError)
+    monkeypatch.undo()
+    assert proposal.require_approved(project)["status"] == "approved"
 
 
 def test_require_approved_rejects_hash_tampering(tmp_path: Path):
@@ -366,3 +441,19 @@ def test_cli_reports_non_object_proposal_instead_of_crashing(tmp_path: Path, cap
 
     assert main(["validate-proposal", str(project), str(proposal_path)]) == 2
     assert "schema root" in capsys.readouterr().err
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+def test_proposal_schema_is_packaged_and_present_in_built_wheel(tmp_path: Path):
+    _proposal_module()
+    packaged_schema = resources.files("pve").joinpath(
+        "schemas", "proposal.schema.json"
+    )
+    assert packaged_schema.is_file()
+    Draft202012Validator.check_schema(json.loads(packaged_schema.read_text("utf-8")))
+
+    from setuptools import build_meta
+
+    wheel_name = build_meta.build_wheel(str(tmp_path))
+    with zipfile.ZipFile(tmp_path / wheel_name) as wheel:
+        assert "pve/schemas/proposal.schema.json" in wheel.namelist()

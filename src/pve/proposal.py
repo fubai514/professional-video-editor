@@ -1,16 +1,25 @@
+"""Validate and gate editorial proposals.
+
+The canonical SHA-256 is an integrity checksum for accidental edits or
+corruption. It is not adversarial authentication: deliberate modification
+followed by recomputing the checksum is outside the approved threat model.
+"""
+
 from __future__ import annotations
 
 from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
+from importlib import resources
 import json
 import math
+import os
 from pathlib import Path
+import tempfile
 from typing import Any
 
 from jsonschema import Draft202012Validator, FormatChecker
 
-from .atomic import write_json
 from .models import ProjectManifest
 
 
@@ -18,11 +27,11 @@ class ProposalNotApproved(RuntimeError):
     """Raised when downstream work does not have a valid approved proposal."""
 
 
-_SCHEMA_PATH = Path(__file__).parents[2] / "schemas" / "proposal.schema.json"
-
-
 def _schema() -> dict[str, Any]:
-    return json.loads(_SCHEMA_PATH.read_text(encoding="utf-8"))
+    schema_resource = resources.files(__package__).joinpath(
+        "schemas", "proposal.schema.json"
+    )
+    return json.loads(schema_resource.read_text(encoding="utf-8"))
 
 
 def _finite_number(value: object) -> bool:
@@ -65,6 +74,16 @@ def validate_segments(
     return errors
 
 
+def _indexed_segment_errors(
+    segments: list[tuple[int, dict[str, object]]], durations: dict[str, float]
+) -> list[str]:
+    errors: list[str] = []
+    for original_index, segment in segments:
+        for error in validate_segments([segment], durations):
+            errors.append(error.replace("segments[0]", f"segments[{original_index}]"))
+    return errors
+
+
 def _schema_errors(value: object) -> list[str]:
     validator = Draft202012Validator(_schema(), format_checker=FormatChecker())
     errors: list[str] = []
@@ -74,14 +93,14 @@ def _schema_errors(value: object) -> list[str]:
     return errors
 
 
-def _overlap_errors(segments: list[dict[str, object]]) -> list[str]:
+def _overlap_errors(segments: list[tuple[int, dict[str, object]]]) -> list[str]:
     errors: list[str] = []
-    for index, segment in enumerate(segments):
+    for position, (index, segment) in enumerate(segments):
         source_in = segment.get("source_in")
         source_out = segment.get("source_out")
         if not (_finite_number(source_in) and _finite_number(source_out)):
             continue
-        for prior_index, prior in enumerate(segments[:index]):
+        for prior_index, prior in segments[:position]:
             if (
                 segment.get("source_id") != prior.get("source_id")
                 or segment.get("track") != prior.get("track")
@@ -117,11 +136,15 @@ def validate_proposal(
     segments_value = value.get("segments")
     if not isinstance(segments_value, list):
         return errors
-    segments = [item for item in segments_value if isinstance(item, dict)]
-    errors.extend(validate_segments(segments, durations))
+    indexed_segments = [
+        (index, item)
+        for index, item in enumerate(segments_value)
+        if isinstance(item, dict)
+    ]
+    errors.extend(_indexed_segment_errors(indexed_segments, durations))
 
     manifest_ids = {source.source_id for source in manifest.sources}
-    for index, segment in enumerate(segments):
+    for index, segment in indexed_segments:
         source_id = segment.get("source_id")
         if source_id not in manifest_ids:
             errors.append(f"segments[{index}].source_id is not in the project manifest")
@@ -133,7 +156,7 @@ def validate_proposal(
                 f"segments[{index}].source_id has no finite positive source duration"
             )
 
-    orders = [segment.get("destination_order") for segment in segments]
+    orders = [segment.get("destination_order") for _, segment in indexed_segments]
     integer_orders = [
         order
         for order in orders
@@ -147,7 +170,7 @@ def validate_proposal(
         elif len(set(integer_orders)) != len(integer_orders):
             errors.append("segments must be sorted by destination_order")
 
-    errors.extend(_overlap_errors(segments))
+    errors.extend(_overlap_errors(indexed_segments))
     return errors
 
 
@@ -180,6 +203,21 @@ def load_project_context(
     return manifest, durations
 
 
+def _write_json_exclusive(path: Path, value: dict[str, object]) -> None:
+    """Atomically install a complete JSON file without replacing an existing one."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(value, handle, ensure_ascii=False, indent=2, allow_nan=False)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.link(temp_name, path)
+    finally:
+        Path(temp_name).unlink(missing_ok=True)
+
+
 def approve_proposal(project_dir: Path, proposal_path: Path) -> Path:
     value = json.loads(proposal_path.read_text(encoding="utf-8"))
     manifest, durations = load_project_context(project_dir)
@@ -190,9 +228,6 @@ def approve_proposal(project_dir: Path, proposal_path: Path) -> Path:
         raise ValueError("\n".join(errors))
 
     destination = project_dir / "timeline" / "proposal-approved.json"
-    if destination.exists():
-        raise FileExistsError(f"approved proposal already exists: {destination}")
-
     approved = deepcopy(value)
     approved["status"] = "approved"
     approved["approved_at"] = datetime.now(timezone.utc).isoformat()
@@ -200,7 +235,12 @@ def approve_proposal(project_dir: Path, proposal_path: Path) -> Path:
     approved_errors = validate_proposal(approved, manifest, durations)
     if approved_errors:
         raise ValueError("\n".join(approved_errors))
-    write_json(destination, approved)
+    try:
+        _write_json_exclusive(destination, approved)
+    except FileExistsError as exc:
+        raise FileExistsError(
+            f"approved proposal already exists: {destination}"
+        ) from exc
     return destination
 
 
