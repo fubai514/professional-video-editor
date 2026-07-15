@@ -1,8 +1,10 @@
 import json
+import os
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
-from jsonschema import validate
+from jsonschema import ValidationError, validate
 
 from pve.project import init_project
 from pve.tooling import ToolResult
@@ -267,12 +269,111 @@ def test_inspect_project_creates_only_required_proxies_with_exact_arguments(
     )
 
     expected_destination = project / "proxies" / "source-001.mp4"
+    temporary_destination = Path(calls[1][-1])
     assert calls[1] == inspect_media.build_proxy_args(
-        source.resolve(), expected_destination.resolve()
+        source.resolve(), temporary_destination
     )
+    assert temporary_destination != expected_destination.resolve()
+    assert temporary_destination.parent == expected_destination.resolve().parent
+    assert temporary_destination.name.startswith(f".{expected_destination.stem}.")
+    assert temporary_destination.name.endswith(".tmp.mp4")
     media = json.loads((project / "analysis" / "media.json").read_text("utf-8"))
     assert media["sources"][0]["proxy"]["path"] == str(expected_destination.resolve())
     assert media["sources"][0]["proxy"]["created"] is True
+    assert expected_destination.read_bytes() == b"proxy"
+    stage = json.loads((project / "stages" / "inspect.json").read_text("utf-8"))
+    assert stage["outputs"]["proxy:source-001"] == str(expected_destination.resolve())
+
+
+def test_proxy_nonzero_cleans_temp_and_preserves_existing_final(tmp_path: Path):
+    inspect_media = _inspect_module()
+    source = tmp_path / "source.mov"
+    source.write_bytes(b"media")
+    project = tmp_path / "project"
+    init_project(project, [source])
+    destination = project / "proxies" / "source-001.mp4"
+    destination.write_bytes(b"existing-final")
+
+    def runner(args):
+        if args[0] == "ffprobe":
+            return _result(args, _payload(codec="prores"))
+        Path(args[-1]).write_bytes(b"partial")
+        return ToolResult(tuple(args), 1, "", "encoder failed")
+
+    with pytest.raises(RuntimeError, match="encoder failed"):
+        inspect_media.inspect_project(
+            project,
+            create_proxies=True,
+            runner=runner,
+            tool_status_provider=_ready_tools,
+        )
+
+    assert destination.read_bytes() == b"existing-final"
+    assert list(destination.parent.glob(f".{destination.stem}.*.tmp.mp4")) == []
+
+
+@pytest.mark.parametrize("output_mode", ["missing", "zero"])
+def test_proxy_success_without_nonzero_output_preserves_existing_final(
+    tmp_path: Path, output_mode: str
+):
+    inspect_media = _inspect_module()
+    source = tmp_path / "source.mov"
+    source.write_bytes(b"media")
+    project = tmp_path / "project"
+    init_project(project, [source])
+    destination = project / "proxies" / "source-001.mp4"
+    destination.write_bytes(b"existing-final")
+
+    def runner(args):
+        if args[0] == "ffprobe":
+            return _result(args, _payload(codec="prores"))
+        if output_mode == "zero":
+            Path(args[-1]).write_bytes(b"")
+        return ToolResult(tuple(args), 0, "", "")
+
+    with pytest.raises(RuntimeError, match="nonzero output"):
+        inspect_media.inspect_project(
+            project,
+            create_proxies=True,
+            runner=runner,
+            tool_status_provider=_ready_tools,
+        )
+
+    assert destination.read_bytes() == b"existing-final"
+    assert list(destination.parent.glob(f".{destination.stem}.*.tmp.mp4")) == []
+
+
+def test_proxy_replace_error_cleans_temp_and_preserves_existing_final(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    inspect_media = _inspect_module()
+    source = tmp_path / "source.mov"
+    source.write_bytes(b"media")
+    project = tmp_path / "project"
+    init_project(project, [source])
+    destination = project / "proxies" / "source-001.mp4"
+    destination.write_bytes(b"existing-final")
+
+    def fail_replace(_source, _destination):
+        raise OSError("injected proxy replace failure")
+
+    def runner(args):
+        if args[0] == "ffprobe":
+            return _result(args, _payload(codec="prores"))
+        Path(args[-1]).write_bytes(b"complete-proxy")
+        monkeypatch.setattr(os, "replace", fail_replace)
+        return ToolResult(tuple(args), 0, "", "")
+
+    with pytest.raises(OSError, match="injected proxy replace failure"):
+        inspect_media.inspect_project(
+            project,
+            create_proxies=True,
+            runner=runner,
+            tool_status_provider=_ready_tools,
+        )
+
+    assert destination.read_bytes() == b"existing-final"
+    assert list(destination.parent.glob(f".{destination.stem}.*.tmp.mp4")) == []
 
 
 def test_inspect_stage_reuses_current_outputs_and_invalidates_on_proxy_config(
@@ -306,6 +407,94 @@ def test_inspect_stage_reuses_current_outputs_and_invalidates_on_proxy_config(
     assert second.reused is True
     assert third.reused is False
     assert len(calls) == 2
+
+
+def test_deleted_proxy_invalidates_inspect_stage_and_recreates_proxy(tmp_path: Path):
+    inspect_media = _inspect_module()
+    source = tmp_path / "source.mov"
+    source.write_bytes(b"media")
+    project = tmp_path / "project"
+    init_project(project, [source])
+    calls: list[list[str]] = []
+
+    def runner(args):
+        calls.append(args)
+        if args[0] == "ffprobe":
+            return _result(args, _payload(codec="prores"))
+        Path(args[-1]).write_bytes(b"proxy")
+        return ToolResult(tuple(args), 0, "", "")
+
+    first = inspect_media.inspect_project(
+        project,
+        create_proxies=True,
+        runner=runner,
+        tool_status_provider=_ready_tools,
+    )
+    proxy_path = project / "proxies" / "source-001.mp4"
+    proxy_path.unlink()
+    second = inspect_media.inspect_project(
+        project,
+        create_proxies=True,
+        runner=runner,
+        tool_status_provider=_ready_tools,
+    )
+
+    assert first.reused is False
+    assert second.reused is False
+    assert proxy_path.read_bytes() == b"proxy"
+    assert [args[0] for args in calls] == ["ffprobe", "ffmpeg", "ffprobe", "ffmpeg"]
+
+
+def test_missing_json_stage_output_invalidates_inspect_stage(tmp_path: Path):
+    inspect_media = _inspect_module()
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"media")
+    project = tmp_path / "project"
+    init_project(project, [source])
+    calls: list[list[str]] = []
+
+    def runner(args):
+        calls.append(args)
+        return _result(args, _payload())
+
+    inspect_media.inspect_project(
+        project, runner=runner, tool_status_provider=_ready_tools
+    )
+    (project / "analysis" / "media.json").unlink()
+    rerun = inspect_media.inspect_project(
+        project, runner=runner, tool_status_provider=_ready_tools
+    )
+
+    assert rerun.reused is False
+    assert len(calls) == 2
+
+
+def test_tool_full_version_change_invalidates_inspect_stage(tmp_path: Path):
+    inspect_media = _inspect_module()
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"media")
+    project = tmp_path / "project"
+    init_project(project, [source])
+    calls: list[list[str]] = []
+    statuses = _ready_tools()
+
+    def runner(args):
+        calls.append(args)
+        return _result(args, _payload())
+
+    inspect_media.inspect_project(
+        project, runner=runner, tool_status_provider=lambda: statuses
+    )
+    statuses = deepcopy(statuses)
+    statuses["ffmpeg"]["version"] = "ffmpeg version 8.1.2 second-full-build"
+    rerun = inspect_media.inspect_project(
+        project, runner=runner, tool_status_provider=lambda: statuses
+    )
+
+    stage = json.loads((project / "stages" / "inspect.json").read_text("utf-8"))
+    assert rerun.reused is False
+    assert len(calls) == 2
+    assert stage["inputs"]["tool:ffmpeg"] == "ffmpeg version 8.1.2 second-full-build"
 
 
 @pytest.mark.parametrize(
@@ -355,6 +544,29 @@ def test_inspect_project_fails_before_outputs_for_unready_required_tools(
     assert not (project / "stages" / "inspect.json").exists()
 
 
+def test_probe_failure_still_persists_detected_required_tool_versions(tmp_path: Path):
+    inspect_media = _inspect_module()
+    source = tmp_path / "broken.mp4"
+    source.write_bytes(b"media")
+    project = tmp_path / "project"
+    init_project(project, [source])
+
+    def runner(args):
+        return ToolResult(tuple(args), 1, "", "bad media")
+
+    with pytest.raises(RuntimeError, match="bad media"):
+        inspect_media.inspect_project(
+            project, runner=runner, tool_status_provider=_ready_tools
+        )
+
+    manifest = json.loads((project / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["tool_versions"] == {
+        "ffmpeg": "ffmpeg version 8.1.2-full_build-www.gyan.dev",
+        "ffprobe": "ffprobe version 8.1.2-full_build-www.gyan.dev",
+    }
+    assert not (project / "stages" / "inspect.json").exists()
+
+
 def test_media_analysis_validates_against_schema(tmp_path: Path):
     inspect_media = _inspect_module()
     source = tmp_path / "source.mp4"
@@ -374,3 +586,46 @@ def test_media_analysis_validates_against_schema(tmp_path: Path):
         )
     )
     validate(instance=analysis, schema=schema)
+
+
+@pytest.mark.parametrize(
+    ("target", "field", "value"),
+    [
+        ("root", "unexpected", True),
+        ("source", "unexpected", True),
+        ("probe", "duration_seconds", "12.5"),
+        ("proxy", "created", "yes"),
+    ],
+)
+def test_media_analysis_schema_rejects_extra_properties_and_wrong_types(
+    tmp_path: Path, target: str, field: str, value: object
+):
+    schema = json.loads(
+        (Path(__file__).parents[1] / "schemas" / "analysis.schema.json").read_text(
+            "utf-8"
+        )
+    )
+    source_item = {
+        "source_id": "source-001",
+        "source_path": str(tmp_path / "source.mp4"),
+        "sha256": "0" * 64,
+        "probe": {
+            "path": str(tmp_path / "source.mp4"),
+            "duration_seconds": 12.5,
+            "video": None,
+            "audio": None,
+            "chapters": [],
+        },
+        "proxy": {"required": False, "reasons": [], "path": None, "created": False},
+    }
+    analysis = {"schema_version": "1.0", "sources": [source_item]}
+    targets = {
+        "root": analysis,
+        "source": source_item,
+        "probe": source_item["probe"],
+        "proxy": source_item["proxy"],
+    }
+    targets[target][field] = value
+
+    with pytest.raises(ValidationError):
+        validate(instance=analysis, schema=schema)

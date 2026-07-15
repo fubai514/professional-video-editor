@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
+import tempfile
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -159,6 +161,29 @@ def build_proxy_args(source: Path, destination: Path) -> list[str]:
     ]
 
 
+def _render_proxy(source: Path, destination: Path, runner: Runner) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary_name = tempfile.mkstemp(
+        dir=destination.parent,
+        prefix=f".{destination.stem}.",
+        suffix=f".tmp{destination.suffix}",
+    )
+    os.close(fd)
+    temporary = Path(temporary_name)
+    try:
+        result = runner(build_proxy_args(source, temporary))
+        if result.returncode != 0:
+            detail = result.stderr.strip() or "ffmpeg exited without an error message"
+            raise RuntimeError(f"proxy creation failed for {source}: {detail}")
+        if not temporary.exists() or temporary.stat().st_size <= 0:
+            raise RuntimeError(
+                f"proxy creation produced no nonzero output for {source}: {temporary}"
+            )
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def _required_versions(
     statuses: dict[str, dict[str, str | bool]],
 ) -> dict[str, str]:
@@ -235,6 +260,20 @@ def _updated_manifest(
     )
 
 
+def _manifest_with_versions(
+    manifest: ProjectManifest,
+    versions: dict[str, str],
+) -> ProjectManifest:
+    return ProjectManifest(
+        schema_version=manifest.schema_version,
+        project_id=manifest.project_id,
+        created_at=manifest.created_at,
+        sources=manifest.sources,
+        tool_versions={**manifest.tool_versions, **versions},
+        artifacts=manifest.artifacts,
+    )
+
+
 def inspect_project(
     project_dir: Path,
     *,
@@ -250,6 +289,8 @@ def inspect_project(
         json.loads(manifest_path.read_text(encoding="utf-8"))
     )
     versions = _required_versions(tool_status_provider())
+    manifest = _manifest_with_versions(manifest, versions)
+    write_json(manifest_path, manifest.to_dict())
     media_path = (project_dir / "analysis" / "media.json").resolve()
     proxy_map_path = (project_dir / "analysis" / "proxy-map.json").resolve()
     outputs = {"media": str(media_path), "proxy_map": str(proxy_map_path)}
@@ -272,14 +313,8 @@ def inspect_project(
         proxy_path: Path | None = None
         if create_proxies and proxy_required:
             proxy_path = (project_dir / "proxies" / f"{source.source_id}.mp4").resolve()
-            result = runner(build_proxy_args(source_path, proxy_path))
-            if result.returncode != 0:
-                detail = result.stderr.strip() or "ffmpeg exited without an error message"
-                raise RuntimeError(f"proxy creation failed for {source_path}: {detail}")
-            if not proxy_path.exists():
-                raise RuntimeError(
-                    f"proxy creation reported success but produced no file: {proxy_path}"
-                )
+            _render_proxy(source_path, proxy_path, runner)
+            outputs[f"proxy:{source.source_id}"] = str(proxy_path)
         analysis_sources.append(
             {
                 "source_id": source.source_id,
