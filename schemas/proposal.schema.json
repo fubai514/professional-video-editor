@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pve.local/schemas/proposal.schema.json",
+  "title": "Professional Video Editor Editorial Proposal",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "status",
+    "goal",
+    "platform",
+    "aspect_ratio",
+    "target_duration_seconds",
+    "segments",
+    "audio",
+    "captions",
+    "color",
+    "graphics",
+    "exports",
+    "cloud_operations"
+  ],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "status": {"enum": ["draft", "approved"]},
+    "goal": {"type": "string", "minLength": 1},
+    "platform": {"type": "string", "minLength": 1},
+    "aspect_ratio": {"type": "string", "minLength": 1},
+    "target_duration_seconds": {"type": "number", "exclusiveMinimum": 0},
+    "segments": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "source_id",
+          "source_in",
+          "source_out",
+          "track",
+          "destination_order",
+          "reason"
+        ],
+        "properties": {
+          "source_id": {"type": "string", "minLength": 1},
+          "source_in": {"type": "number", "minimum": 0},
+          "source_out": {"type": "number", "exclusiveMinimum": 0},
+          "track": {"type": "string", "minLength": 1},
+          "destination_order": {"type": "integer", "minimum": 0},
+          "reason": {"type": "string", "minLength": 1}
+        },
+        "additionalProperties": false
+      }
+    },
+    "audio": {"$ref": "#/$defs/notes"},
+    "captions": {"$ref": "#/$defs/notes"},
+    "color": {"$ref": "#/$defs/notes"},
+    "graphics": {"$ref": "#/$defs/notes"},
+    "exports": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {"type": "string", "minLength": 1},
+          "format": {"type": "string", "minLength": 1}
+        },
+        "additionalProperties": false
+      }
+    },
+    "cloud_operations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["operation", "explanation", "user_approved"],
+        "properties": {
+          "operation": {"type": "string", "minLength": 1},
+          "explanation": {"type": "string", "minLength": 1},
+          "user_approved": {"const": true}
+        },
+        "additionalProperties": false
+      }
+    },
+    "approved_at": {"type": "string", "format": "date-time"},
+    "approval_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  },
+  "$defs": {
+    "notes": {
+      "type": "object",
+      "properties": {
+        "notes": {"type": "string"}
+      },
+      "additionalProperties": false
+    }
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"status": {"const": "approved"}}},
+      "then": {"required": ["approved_at", "approval_sha256"]},
+      "else": {
+        "not": {
+          "anyOf": [
+            {"required": ["approved_at"]},
+            {"required": ["approval_sha256"]}
+          ]
+        }
+      }
+    }
+  ],
+  "additionalProperties": false
+}

@@ -10,6 +10,7 @@ from . import __version__
 from .analyze import analyze_project
 from .inspect_media import inspect_project
 from .project import init_project
+from .proposal import approve_proposal, load_project_context, validate_proposal
 from .tooling import doctor
 
 
@@ -51,6 +52,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--device", choices=("auto", "cuda", "cpu"), default="auto"
     )
     analyze_parser.add_argument("--force", action="store_true")
+    validate_parser = sub.add_parser("validate-proposal")
+    validate_parser.add_argument("project", type=Path)
+    validate_parser.add_argument("file", type=Path)
+    approve_parser = sub.add_parser("approve")
+    approve_parser.add_argument("project", type=Path)
+    approve_parser.add_argument("file", type=Path)
     return parser
 
 
@@ -110,4 +117,28 @@ def main(argv: list[str] | None = None) -> int:
             source_ids = summary[status]
             print(f"{status}: {', '.join(source_ids) if source_ids else 'none'}")
         return 2 if summary["failed"] else 0
+    if args.command == "validate-proposal":
+        try:
+            value = json.loads(args.file.read_text(encoding="utf-8"))
+            manifest, durations = load_project_context(args.project)
+            errors = validate_proposal(value, manifest, durations)
+        except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            print(f"validate-proposal failed: {exc}", file=sys.stderr)
+            return 2
+        if errors:
+            for error in errors:
+                print(error, file=sys.stderr)
+            return 2
+        print("proposal is valid")
+        return 0
+    if args.command == "approve":
+        try:
+            approved_path = approve_proposal(args.project, args.file)
+            approved = json.loads(approved_path.read_text(encoding="utf-8"))
+        except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            print(f"approve failed: {exc}", file=sys.stderr)
+            return 2
+        print(approved_path)
+        print(approved["approval_sha256"])
+        return 0
     raise AssertionError(f"unhandled command: {args.command}")

@@ -1,0 +1,229 @@
+from __future__ import annotations
+
+from copy import deepcopy
+from datetime import datetime, timezone
+import hashlib
+import json
+import math
+from pathlib import Path
+from typing import Any
+
+from jsonschema import Draft202012Validator, FormatChecker
+
+from .atomic import write_json
+from .models import ProjectManifest
+
+
+class ProposalNotApproved(RuntimeError):
+    """Raised when downstream work does not have a valid approved proposal."""
+
+
+_SCHEMA_PATH = Path(__file__).parents[2] / "schemas" / "proposal.schema.json"
+
+
+def _schema() -> dict[str, Any]:
+    return json.loads(_SCHEMA_PATH.read_text(encoding="utf-8"))
+
+
+def _finite_number(value: object) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+
+def validate_segments(
+    segments: list[dict[str, object]], durations: dict[str, float]
+) -> list[str]:
+    errors: list[str] = []
+    for index, segment in enumerate(segments):
+        source_id = segment.get("source_id")
+        source_in = segment.get("source_in")
+        source_out = segment.get("source_out")
+        reason = segment.get("reason")
+
+        valid_in = _finite_number(source_in) and float(source_in) >= 0
+        valid_out = _finite_number(source_out)
+        if "source_in" in segment and not valid_in:
+            errors.append(
+                f"segments[{index}].source_in must be finite and nonnegative"
+            )
+        if "source_out" in segment and not valid_out:
+            errors.append(f"segments[{index}].source_out must be finite")
+        if valid_out and (not valid_in or float(source_out) <= float(source_in)):
+            errors.append(
+                f"segments[{index}].source_out must be greater than source_in"
+            )
+        duration = durations.get(str(source_id))
+        if valid_out and duration is not None and float(source_out) > duration:
+            errors.append(
+                f"segments[{index}].source_out exceeds source duration {duration}"
+            )
+        if isinstance(reason, str) and not reason.strip():
+            errors.append(f"segments[{index}].reason must not be empty")
+    return errors
+
+
+def _schema_errors(value: object) -> list[str]:
+    validator = Draft202012Validator(_schema(), format_checker=FormatChecker())
+    errors: list[str] = []
+    for error in sorted(validator.iter_errors(value), key=lambda item: list(item.path)):
+        location = ".".join(str(part) for part in error.absolute_path) or "root"
+        errors.append(f"schema {location}: {error.message}")
+    return errors
+
+
+def _overlap_errors(segments: list[dict[str, object]]) -> list[str]:
+    errors: list[str] = []
+    for index, segment in enumerate(segments):
+        source_in = segment.get("source_in")
+        source_out = segment.get("source_out")
+        if not (_finite_number(source_in) and _finite_number(source_out)):
+            continue
+        for prior_index, prior in enumerate(segments[:index]):
+            if (
+                segment.get("source_id") != prior.get("source_id")
+                or segment.get("track") != prior.get("track")
+            ):
+                continue
+            prior_in = prior.get("source_in")
+            prior_out = prior.get("source_out")
+            if not (_finite_number(prior_in) and _finite_number(prior_out)):
+                continue
+            if float(source_in) < float(prior_out) and float(prior_in) < float(
+                source_out
+            ):
+                errors.append(
+                    f"segments[{index}] overlaps segments[{prior_index}] on "
+                    f"{segment.get('source_id')} track {segment.get('track')}"
+                )
+    return errors
+
+
+def validate_proposal(
+    value: dict,
+    manifest: ProjectManifest,
+    durations: dict[str, float],
+) -> list[str]:
+    errors = _schema_errors(value)
+    if not isinstance(value, dict):
+        return errors
+
+    target_duration = value.get("target_duration_seconds")
+    if not _finite_number(target_duration):
+        errors.append("target_duration_seconds must be finite")
+
+    segments_value = value.get("segments")
+    if not isinstance(segments_value, list):
+        return errors
+    segments = [item for item in segments_value if isinstance(item, dict)]
+    errors.extend(validate_segments(segments, durations))
+
+    manifest_ids = {source.source_id for source in manifest.sources}
+    for index, segment in enumerate(segments):
+        source_id = segment.get("source_id")
+        if source_id not in manifest_ids:
+            errors.append(f"segments[{index}].source_id is not in the project manifest")
+        elif not (
+            _finite_number(durations.get(str(source_id)))
+            and float(durations[str(source_id)]) > 0
+        ):
+            errors.append(
+                f"segments[{index}].source_id has no finite positive source duration"
+            )
+
+    orders = [segment.get("destination_order") for segment in segments]
+    integer_orders = [
+        order
+        for order in orders
+        if isinstance(order, int) and not isinstance(order, bool)
+    ]
+    if len(integer_orders) == len(orders):
+        if len(set(integer_orders)) != len(integer_orders):
+            errors.append("segments destination_order values must be unique")
+        if integer_orders != sorted(integer_orders):
+            errors.append("segments must be sorted by destination_order")
+        elif len(set(integer_orders)) != len(integer_orders):
+            errors.append("segments must be sorted by destination_order")
+
+    errors.extend(_overlap_errors(segments))
+    return errors
+
+
+def proposal_sha256(value: dict[str, object]) -> str:
+    hashable = {key: item for key, item in value.items() if key != "approval_sha256"}
+    canonical = json.dumps(
+        hashable,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def load_project_context(
+    project_dir: Path,
+) -> tuple[ProjectManifest, dict[str, float]]:
+    manifest_path = project_dir / "manifest.json"
+    media_path = project_dir / "analysis" / "media.json"
+    manifest = ProjectManifest.from_dict(
+        json.loads(manifest_path.read_text(encoding="utf-8"))
+    )
+    media = json.loads(media_path.read_text(encoding="utf-8"))
+    durations: dict[str, float] = {}
+    for source in media["sources"]:
+        duration = source["probe"]["duration_seconds"]
+        if _finite_number(duration) and float(duration) > 0:
+            durations[str(source["source_id"])] = float(duration)
+    return manifest, durations
+
+
+def approve_proposal(project_dir: Path, proposal_path: Path) -> Path:
+    value = json.loads(proposal_path.read_text(encoding="utf-8"))
+    manifest, durations = load_project_context(project_dir)
+    errors = validate_proposal(value, manifest, durations)
+    if isinstance(value, dict) and value.get("status") != "draft":
+        errors.append("proposal status must be draft before approval")
+    if errors:
+        raise ValueError("\n".join(errors))
+
+    destination = project_dir / "timeline" / "proposal-approved.json"
+    if destination.exists():
+        raise FileExistsError(f"approved proposal already exists: {destination}")
+
+    approved = deepcopy(value)
+    approved["status"] = "approved"
+    approved["approved_at"] = datetime.now(timezone.utc).isoformat()
+    approved["approval_sha256"] = proposal_sha256(approved)
+    approved_errors = validate_proposal(approved, manifest, durations)
+    if approved_errors:
+        raise ValueError("\n".join(approved_errors))
+    write_json(destination, approved)
+    return destination
+
+
+def require_approved(project_dir: Path) -> dict[str, object]:
+    path = project_dir / "timeline" / "proposal-approved.json"
+    if not path.exists():
+        raise ProposalNotApproved(f"approved proposal does not exist: {path}")
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(value, dict):
+            raise ProposalNotApproved("approved proposal schema root is not an object")
+        actual_hash = value.get("approval_sha256")
+        expected_hash = proposal_sha256(value)
+        if actual_hash != expected_hash:
+            raise ProposalNotApproved("approved proposal hash does not match")
+        manifest, durations = load_project_context(project_dir)
+        errors = validate_proposal(value, manifest, durations)
+        if value.get("status") != "approved":
+            errors.append("proposal status is not approved")
+        if errors:
+            raise ProposalNotApproved("; ".join(errors))
+    except ProposalNotApproved:
+        raise
+    except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise ProposalNotApproved(f"approved proposal is invalid: {exc}") from exc
+    return value
