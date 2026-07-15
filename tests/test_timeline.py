@@ -138,6 +138,10 @@ def test_compile_creates_default_tracks_and_complete_render_spec(tmp_path: Path)
     assert render["schema_version"] == "1.0"
     assert render["proposal_sha256"] == approved["approval_sha256"]
     assert len(render["inspected_media_sha256"]) == 64
+    assert render["audio_mix"] == {
+        "dialogue_gain_db": 0.0,
+        "music": None,
+    }
     assert render["target"] == {
         "width": 1920,
         "height": 1080,

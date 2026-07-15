@@ -72,7 +72,7 @@
         "additionalProperties": false
       }
     },
-    "audio": {"$ref": "#/$defs/notes"},
+    "audio": {"$ref": "#/$defs/audio"},
     "captions": {"$ref": "#/$defs/notes"},
     "color": {"$ref": "#/$defs/notes"},
     "graphics": {"$ref": "#/$defs/notes"},
@@ -105,6 +105,26 @@
     "approval_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
   },
   "$defs": {
+    "audio": {
+      "type": "object",
+      "properties": {
+        "notes": {"type": "string"},
+        "dialogue_gain_db": {"type": "number"},
+        "music": {"$ref": "#/$defs/music"}
+      },
+      "additionalProperties": false
+    },
+    "music": {
+      "type": "object",
+      "required": ["source_id", "source_in", "gain_db", "loop"],
+      "properties": {
+        "source_id": {"type": "string", "minLength": 1},
+        "source_in": {"type": "number", "minimum": 0},
+        "gain_db": {"type": "number"},
+        "loop": {"type": "boolean"}
+      },
+      "additionalProperties": false
+    },
     "notes": {
       "type": "object",
       "properties": {

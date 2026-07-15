@@ -8,6 +8,7 @@
     "proposal_sha256",
     "inspected_media_sha256",
     "target",
+    "audio_mix",
     "segments"
   ],
   "properties": {
@@ -31,6 +32,37 @@
         "codec": {"type": "string", "minLength": 1},
         "encoder": {"type": "string", "minLength": 1},
         "output_path": {"type": "string", "minLength": 1}
+      },
+      "additionalProperties": false
+    },
+    "audio_mix": {
+      "type": "object",
+      "required": ["dialogue_gain_db", "music"],
+      "properties": {
+        "dialogue_gain_db": {"type": "number"},
+        "music": {
+          "oneOf": [
+            {"type": "null"},
+            {
+              "type": "object",
+              "required": [
+                "source_id",
+                "source_url",
+                "source_in",
+                "gain_db",
+                "loop"
+              ],
+              "properties": {
+                "source_id": {"type": "string", "minLength": 1},
+                "source_url": {"type": "string", "minLength": 1},
+                "source_in": {"type": "number", "minimum": 0},
+                "gain_db": {"type": "number"},
+                "loop": {"type": "boolean"}
+              },
+              "additionalProperties": false
+            }
+          ]
+        }
       },
       "additionalProperties": false
     },

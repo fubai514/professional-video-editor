@@ -187,6 +187,42 @@ def _combine_audio(
     return audio_label
 
 
+def _output_duration(segments: list[dict[str, object]]) -> float:
+    duration = float(segments[0]["source_range"]["duration"])
+    for index in range(1, len(segments)):
+        transition = segments[index - 1].get("transition")
+        duration += float(segments[index]["source_range"]["duration"])
+        if isinstance(transition, dict):
+            duration -= float(transition["duration"])
+    return duration
+
+
+def _mix_audio(
+    graph: list[str],
+    dialogue_label: str,
+    audio_mix: dict[str, object],
+    input_indices: dict[str, int],
+    output_duration: float,
+) -> str:
+    dialogue_gain = _number(audio_mix.get("dialogue_gain_db", 0.0))
+    graph.append(f"[{dialogue_label}]volume={dialogue_gain}dB[dialogue]")
+    music = audio_mix.get("music")
+    if not isinstance(music, dict):
+        return "dialogue"
+    source = str(music["source_url"])
+    source_in = _number(music["source_in"])
+    music_gain = _number(music["gain_db"])
+    graph.append(
+        f"[{input_indices[source]}:a]"
+        f"atrim=start={source_in}:duration={_number(output_duration)},"
+        f"asetpts=PTS-STARTPTS,volume={music_gain}dB[music]"
+    )
+    graph.append(
+        "[dialogue][music]amix=inputs=2:duration=first:normalize=0[mixed]"
+    )
+    return "mixed"
+
+
 def build_render_args(spec: dict[str, object]) -> list[str]:
     """Return one deterministic, shell-free FFmpeg argument vector."""
     target = spec.get("target")
@@ -202,10 +238,23 @@ def build_render_args(spec: dict[str, object]) -> list[str]:
         source = str(segment["source_url"])
         if source not in sources:
             sources.append(source)
+    audio_mix = spec.get("audio_mix")
+    if not isinstance(audio_mix, dict):
+        audio_mix = {"dialogue_gain_db": 0.0, "music": None}
+    music = audio_mix.get("music")
+    looping_sources: set[str] = set()
+    if isinstance(music, dict):
+        music_source = str(music["source_url"])
+        if music_source not in sources:
+            sources.append(music_source)
+        if music.get("loop") is True:
+            looping_sources.add(music_source)
     input_indices = {source: index for index, source in enumerate(sources)}
 
     args = ["ffmpeg", "-hide_banner", "-nostdin", "-y"]
     for source in sources:
+        if source in looping_sources:
+            args.extend(["-stream_loop", "-1"])
         args.extend(["-i", source])
 
     graph: list[str] = []
@@ -230,6 +279,13 @@ def build_render_args(spec: dict[str, object]) -> list[str]:
             )
         video_label, audio_label = _combine_segments(graph, segments)
         graph.append(f"[{video_label}]null[vout]")
+    audio_label = _mix_audio(
+        graph,
+        audio_label,
+        audio_mix,
+        input_indices,
+        _output_duration(segments),
+    )
     if spec.get("_web_loudnorm", True):
         graph.append(f"[{audio_label}]{_loudnorm_filter(spec)}[aout]")
     else:
@@ -270,6 +326,18 @@ def _is_same_path(left: Path, right: Path) -> bool:
 def _validate_paths(spec: dict[str, object], manifest: ProjectManifest) -> Path:
     target = spec["target"]
     output = Path(str(target["output_path"])).resolve()
+    manifest_sources = {
+        source.source_id: Path(source.path) for source in manifest.sources
+    }
+    audio_mix = spec.get("audio_mix")
+    music = audio_mix.get("music") if isinstance(audio_mix, dict) else None
+    if isinstance(music, dict):
+        expected_music = manifest_sources.get(str(music["source_id"]))
+        actual_music = Path(str(music["source_url"]))
+        if expected_music is None or not _is_same_path(expected_music, actual_music):
+            raise ValueError(
+                "render spec music source is not bound to its manifest source_id"
+            )
     sources = [Path(source.path) for source in manifest.sources]
     sources.extend(Path(str(item["source_url"])) for item in spec["segments"])
     if any(_is_same_path(output, source) for source in sources):

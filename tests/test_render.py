@@ -32,6 +32,7 @@ def two_clip_render_spec(tmp_path: Path) -> dict[str, object]:
             "encoder": "libx264",
             "output_path": str(tmp_path / "renders" / "final-16x9.mp4"),
         },
+        "audio_mix": {"dialogue_gain_db": 0.0, "music": None},
         "segments": [
             {
                 "source_id": "source-001",
@@ -191,6 +192,7 @@ def _write_render_project(project: Path, *, pending: bool = False) -> dict[str, 
             "encoder": "libx264",
             "output_path": str((project / "renders" / "final.mp4").resolve()),
         },
+        "audio_mix": {"dialogue_gain_db": 0.0, "music": None},
         "segments": [
             {
                 "source_id": "source-001",
@@ -252,6 +254,28 @@ def test_render_refuses_source_output_collision_even_for_dry_run(tmp_path: Path)
     )
 
     with pytest.raises(ValueError, match="source"):
+        render.render_project(project, dry_run=True)
+
+
+def test_render_rejects_music_url_not_bound_to_manifest_source(tmp_path: Path):
+    render = _render_module()
+    project = tmp_path / "project"
+    spec = _write_render_project(project)
+    spec["audio_mix"] = {
+        "dialogue_gain_db": 0.0,
+        "music": {
+            "source_id": "source-001",
+            "source_url": "C:/unapproved/external music.wav",
+            "source_in": 0.0,
+            "gain_db": -12.0,
+            "loop": False,
+        },
+    }
+    (project / "timeline" / "render-spec.json").write_text(
+        json.dumps(spec), encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError, match="music source"):
         render.render_project(project, dry_run=True)
 
 
@@ -361,6 +385,148 @@ def test_auto_encoder_uses_nvenc_only_when_ffmpeg_lists_it(
 
     assert render._detect_encoder() == "h264_nvenc"
     assert observed == [["ffmpeg", "-hide_banner", "-encoders"]]
+
+
+def test_approved_music_is_manifest_mapped_compiled_and_mixed_before_loudnorm(
+    tmp_path: Path,
+):
+    render = _render_module()
+    from pve.proposal import approve_proposal
+    from pve.timeline import compile_timeline
+
+    project = tmp_path / "music project"
+    project.mkdir()
+    for name in ("analysis", "timeline", "renders", "logs", "stages"):
+        (project / name).mkdir()
+    dialogue_path = "C:/素材/dialogue clip.mp4"
+    music_path = "C:/音乐/主题 track.wav"
+    manifest = ProjectManifest(
+        schema_version="1.0",
+        project_id="00000000-0000-0000-0000-000000000002",
+        created_at="2026-07-15T00:00:00+00:00",
+        sources=(
+            MediaSource("source-001", dialogue_path, "0" * 64),
+            MediaSource("source-002", music_path, "1" * 64),
+        ),
+        tool_versions={"ffmpeg": "pending", "ffprobe": "pending"},
+    )
+    (project / "manifest.json").write_text(
+        json.dumps(manifest.to_dict()), encoding="utf-8"
+    )
+    (project / "analysis" / "media.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "sources": [
+                    {
+                        "source_id": "source-001",
+                        "probe": {
+                            "duration_seconds": 4.0,
+                            "video": {"average_frame_rate": 25.0},
+                        },
+                    },
+                    {
+                        "source_id": "source-002",
+                        "probe": {"duration_seconds": 30.0, "video": None},
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    draft = {
+        "schema_version": "1.0",
+        "status": "draft",
+        "goal": "Music-backed edit",
+        "platform": "web",
+        "aspect_ratio": "16:9",
+        "target_duration_seconds": 2.0,
+        "segments": [
+            {
+                "source_id": "source-001",
+                "source_in": 0.0,
+                "source_out": 2.0,
+                "track": "V1",
+                "destination_order": 0,
+                "reason": "Opening",
+            }
+        ],
+        "audio": {
+            "dialogue_gain_db": -2.5,
+            "music": {
+                "source_id": "source-002",
+                "source_in": 0.5,
+                "gain_db": -15.0,
+                "loop": True,
+            },
+        },
+        "captions": {},
+        "color": {},
+        "graphics": {},
+        "exports": [],
+        "cloud_operations": [],
+    }
+    draft_path = tmp_path / "music draft.json"
+    draft_path.write_text(json.dumps(draft), encoding="utf-8")
+
+    approve_proposal(project, draft_path)
+    _otio_path, spec_path = compile_timeline(project)
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    args = render.build_render_args(spec)
+    graph = _filter_graph(args)
+
+    assert spec["audio_mix"] == {
+        "dialogue_gain_db": -2.5,
+        "music": {
+            "source_id": "source-002",
+            "source_url": music_path,
+            "source_in": 0.5,
+            "gain_db": -15.0,
+            "loop": True,
+        },
+    }
+    assert args.count(dialogue_path) == 1
+    assert args.count(music_path) == 1
+    music_index = args.index(music_path)
+    assert args[music_index - 3 : music_index + 1] == [
+        "-stream_loop",
+        "-1",
+        "-i",
+        music_path,
+    ]
+    assert "volume=-2.5dB[dialogue]" in graph
+    assert "atrim=start=0.5:duration=2" in graph
+    assert "volume=-15dB[music]" in graph
+    assert "amix=inputs=2:duration=first:normalize=0" in graph
+    assert graph.index("amix=inputs=2") < graph.index("loudnorm=I=-16")
+
+
+def test_music_reusing_dialogue_source_keeps_one_looped_input(
+    two_clip_render_spec,
+):
+    render = _render_module()
+    source = two_clip_render_spec["segments"][0]["source_url"]
+    two_clip_render_spec["audio_mix"] = {
+        "dialogue_gain_db": 0.0,
+        "music": {
+            "source_id": "source-001",
+            "source_url": source,
+            "source_in": 0.0,
+            "gain_db": -18.0,
+            "loop": True,
+        },
+    }
+
+    args = render.build_render_args(two_clip_render_spec)
+
+    assert args.count(source) == 1
+    source_index = args.index(source)
+    assert args[source_index - 3 : source_index + 1] == [
+        "-stream_loop",
+        "-1",
+        "-i",
+        source,
+    ]
 
 
 def test_cli_render_supports_dry_run(tmp_path: Path, capsys, monkeypatch):

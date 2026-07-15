@@ -70,6 +70,29 @@ def _effects(segment: dict[str, object]) -> dict[str, object]:
     }
 
 
+def _audio_mix(
+    approved: dict[str, object], source_urls: dict[str, str]
+) -> dict[str, object]:
+    audio = approved.get("audio")
+    if not isinstance(audio, dict):
+        audio = {}
+    music = audio.get("music")
+    normalized_music: dict[str, object] | None = None
+    if isinstance(music, dict):
+        source_id = str(music["source_id"])
+        normalized_music = {
+            "source_id": source_id,
+            "source_url": source_urls[source_id],
+            "source_in": float(music["source_in"]),
+            "gain_db": float(music["gain_db"]),
+            "loop": bool(music["loop"]),
+        }
+    return {
+        "dialogue_gain_db": float(audio.get("dialogue_gain_db", 0.0)),
+        "music": normalized_music,
+    }
+
+
 def _transition(
     segment: dict[str, object], current_duration: float, next_duration: float
 ) -> dict[str, object] | None:
@@ -217,6 +240,7 @@ def _compile_values(
             "encoder": "auto",
             "output_path": str((project_dir / "renders" / "final.mp4").resolve()),
         },
+        "audio_mix": _audio_mix(approved, source_urls),
         "segments": render_segments,
     }
     return result, render_spec

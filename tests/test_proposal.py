@@ -309,6 +309,76 @@ def test_schema_accepts_closed_structured_segment_effects():
     ) == []
 
 
+def test_validate_proposal_accepts_manifest_bound_music_contract():
+    proposal = _proposal_module()
+    value = _valid_proposal()
+    value["audio"] = {
+        "notes": "Keep dialogue clear",
+        "dialogue_gain_db": -2.5,
+        "music": {
+            "source_id": "source-002",
+            "source_in": 0.5,
+            "gain_db": -15.0,
+            "loop": True,
+        },
+    }
+
+    assert proposal.validate_proposal(
+        value, _manifest(), {"source-001": 10.0, "source-002": 8.0}
+    ) == []
+
+
+def test_validate_proposal_rejects_unknown_music_source_id():
+    proposal = _proposal_module()
+    value = _valid_proposal()
+    value["audio"] = {
+        "music": {
+            "source_id": "source-999",
+            "source_in": 0.0,
+            "gain_db": -12.0,
+            "loop": False,
+        }
+    }
+
+    errors = proposal.validate_proposal(
+        value, _manifest(), {"source-001": 10.0, "source-002": 8.0}
+    )
+
+    assert "audio.music.source_id is not in the project manifest" in errors
+
+
+@pytest.mark.parametrize(
+    ("field", "invalid", "message"),
+    [
+        ("dialogue_gain_db", math.nan, "audio.dialogue_gain_db must be finite"),
+        ("dialogue_gain_db", math.inf, "audio.dialogue_gain_db must be finite"),
+        ("source_in", math.nan, "audio.music.source_in must be finite and nonnegative"),
+        ("source_in", -1.0, "audio.music.source_in must be finite and nonnegative"),
+        ("gain_db", -math.inf, "audio.music.gain_db must be finite"),
+    ],
+)
+def test_validate_proposal_rejects_invalid_music_numbers(
+    field: str, invalid: float, message: str
+):
+    proposal = _proposal_module()
+    value = _valid_proposal()
+    value["audio"] = {
+        "dialogue_gain_db": invalid if field == "dialogue_gain_db" else 0.0,
+        "music": {
+            "source_id": "source-002",
+            "source_in": invalid if field == "source_in" else 0.0,
+            "gain_db": invalid if field == "gain_db" else -12.0,
+            "loop": False,
+        },
+    }
+
+    errors = proposal.validate_proposal(
+        value, _manifest(), {"source-001": 10.0, "source-002": 8.0}
+    )
+
+    assert message in errors
+
+
 def test_schema_rejects_unknown_structured_effect_fields():
     proposal = _proposal_module()
     value = _valid_proposal()

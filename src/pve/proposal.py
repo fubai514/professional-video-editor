@@ -116,6 +116,31 @@ def _structured_effect_errors(
     return errors
 
 
+def _audio_errors(
+    value: dict[str, object], manifest: ProjectManifest
+) -> list[str]:
+    audio = value.get("audio")
+    if not isinstance(audio, dict):
+        return []
+    errors: list[str] = []
+    if "dialogue_gain_db" in audio and not _finite_number(
+        audio["dialogue_gain_db"]
+    ):
+        errors.append("audio.dialogue_gain_db must be finite")
+    music = audio.get("music")
+    if not isinstance(music, dict):
+        return errors
+    manifest_ids = {source.source_id for source in manifest.sources}
+    if music.get("source_id") not in manifest_ids:
+        errors.append("audio.music.source_id is not in the project manifest")
+    source_in = music.get("source_in")
+    if not (_finite_number(source_in) and float(source_in) >= 0):
+        errors.append("audio.music.source_in must be finite and nonnegative")
+    if not _finite_number(music.get("gain_db")):
+        errors.append("audio.music.gain_db must be finite")
+    return errors
+
+
 def _schema_errors(value: object) -> list[str]:
     validator = Draft202012Validator(_schema(), format_checker=FormatChecker())
     errors: list[str] = []
@@ -175,6 +200,7 @@ def validate_proposal(
     ]
     errors.extend(_indexed_segment_errors(indexed_segments, durations))
     errors.extend(_structured_effect_errors(indexed_segments))
+    errors.extend(_audio_errors(value, manifest))
 
     manifest_ids = {source.source_id for source in manifest.sources}
     for index, segment in indexed_segments:
