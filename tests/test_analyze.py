@@ -1,4 +1,5 @@
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -232,6 +233,86 @@ def test_choose_device_follows_local_nvidia_policy(requested, nvidia_available, 
     analyze = _analyze_module()
 
     assert analyze.choose_device(requested, nvidia_available) == expected
+
+
+def test_windows_cuda_runtime_preloads_pip_installed_dlls(tmp_path, monkeypatch):
+    analyze = _analyze_module()
+    events: list[tuple[str, str]] = []
+    modules = {}
+    for package in ("cuda_runtime", "cublas", "cudnn"):
+        package_dir = tmp_path / "nvidia" / package
+        (package_dir / "bin").mkdir(parents=True)
+        init = package_dir / "__init__.py"
+        init.write_text("", encoding="utf-8")
+        modules[f"nvidia.{package}"] = SimpleNamespace(__file__=str(init))
+
+    monkeypatch.setattr(analyze.os, "name", "nt")
+    monkeypatch.setattr(
+        analyze,
+        "importlib",
+        SimpleNamespace(import_module=lambda name: modules[name]),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        analyze.os,
+        "add_dll_directory",
+        lambda path: events.append(("directory", path)) or object(),
+    )
+    monkeypatch.setattr(
+        analyze,
+        "ctypes",
+        SimpleNamespace(
+            WinDLL=lambda name: events.append(("dll", name)) or object()
+        ),
+        raising=False,
+    )
+    monkeypatch.setattr(analyze, "_CUDA_DIRECTORY_HANDLES", [], raising=False)
+    monkeypatch.setattr(analyze, "_CUDA_DLL_HANDLES", [], raising=False)
+
+    prepare = getattr(analyze, "_prepare_windows_cuda_runtime", lambda: None)
+    prepare()
+
+    assert events == [
+        ("directory", str(tmp_path / "nvidia" / "cuda_runtime" / "bin")),
+        ("directory", str(tmp_path / "nvidia" / "cublas" / "bin")),
+        ("directory", str(tmp_path / "nvidia" / "cudnn" / "bin")),
+        ("dll", "cudart64_12.dll"),
+        ("dll", "cublasLt64_12.dll"),
+        ("dll", "cublas64_12.dll"),
+        ("dll", "cudnn64_9.dll"),
+    ]
+
+
+def test_installed_cuda_transcription_preloads_runtime_before_model(monkeypatch):
+    analyze = _analyze_module()
+    events: list[str] = []
+    info = SimpleNamespace(language="en", language_probability=1.0, duration=0.0)
+
+    class InstalledModel:
+        def __init__(self, _model_name, *, device, compute_type):
+            events.append(f"model:{device}:{compute_type}")
+
+        def transcribe(self, _path, **_kwargs):
+            return iter(()), info
+
+    monkeypatch.setattr(analyze, "WhisperModel", None)
+    monkeypatch.setattr(analyze, "_nvidia_available", lambda: True)
+    monkeypatch.setattr(
+        analyze,
+        "_prepare_windows_cuda_runtime",
+        lambda: events.append("prepare"),
+        raising=False,
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "faster_whisper",
+        SimpleNamespace(WhisperModel=InstalledModel),
+    )
+
+    result = analyze.transcribe(Path("speech.mov"), "tiny", "cuda")
+
+    assert events == ["prepare", "model:cuda:float16"]
+    assert result["device"] == "cuda"
 
 
 def test_transcribe_requests_word_timestamps_vad_and_normalizes_segments(monkeypatch):

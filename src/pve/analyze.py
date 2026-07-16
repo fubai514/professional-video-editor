@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import ctypes
 import hashlib
+import importlib
 import json
 import math
 import os
@@ -49,6 +51,8 @@ open_video = None
 SceneManager = None
 AdaptiveDetector = None
 WhisperModel = None
+_CUDA_DIRECTORY_HANDLES: list[object] = []
+_CUDA_DLL_HANDLES: list[object] = []
 
 
 class FFmpegAnalysisError(RuntimeError):
@@ -301,13 +305,52 @@ def _is_gpu_failure(exc: Exception) -> bool:
     )
 
 
+def _prepare_windows_cuda_runtime() -> None:
+    if os.name != "nt" or _CUDA_DLL_HANDLES:
+        return
+
+    directory_handles: list[object] = []
+    try:
+        packages = [
+            importlib.import_module("nvidia.cuda_runtime"),
+            importlib.import_module("nvidia.cublas"),
+            importlib.import_module("nvidia.cudnn"),
+        ]
+        directories = [Path(package.__file__).parent / "bin" for package in packages]
+        if not all(directory.is_dir() for directory in directories):
+            return
+        directory_handles = [
+            os.add_dll_directory(str(directory)) for directory in directories
+        ]
+        dll_handles = [
+            ctypes.WinDLL(name)
+            for name in (
+                "cudart64_12.dll",
+                "cublasLt64_12.dll",
+                "cublas64_12.dll",
+                "cudnn64_9.dll",
+            )
+        ]
+    except (AttributeError, ImportError, OSError):
+        for handle in directory_handles:
+            close = getattr(handle, "close", None)
+            if close is not None:
+                close()
+        return
+
+    _CUDA_DIRECTORY_HANDLES.extend(directory_handles)
+    _CUDA_DLL_HANDLES.extend(dll_handles)
+
+
 def transcribe(path: Path, model_name: str, device: str) -> dict[str, object]:
+    selected_device, compute_type = choose_device(device, _nvidia_available())
     model_class = WhisperModel
     if model_class is None:
+        if selected_device == "cuda":
+            _prepare_windows_cuda_runtime()
         from faster_whisper import WhisperModel as installed_model
 
         model_class = installed_model
-    selected_device, compute_type = choose_device(device, _nvidia_available())
     device_errors: list[dict[str, str]] = []
     try:
         model = model_class(

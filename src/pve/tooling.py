@@ -14,9 +14,32 @@ class ToolResult:
     stderr: str
 
 
+def _bundled_executable(name: str) -> str | None:
+    if name not in {"ffmpeg", "ffprobe"}:
+        return None
+    candidate = (
+        Path(__file__).resolve().parents[2]
+        / ".tools"
+        / "ffmpeg-8.1.2"
+        / "ffmpeg-8.1.2-essentials_build"
+        / "bin"
+        / f"{name}.exe"
+    )
+    return str(candidate) if candidate.is_file() else None
+
+
+def _resolve_executable(name: str) -> str | None:
+    return shutil.which(name) or _bundled_executable(name)
+
+
 def run_tool(args: list[str], cwd: Path | None = None) -> ToolResult:
+    command = list(args)
+    if command:
+        resolved = _resolve_executable(command[0])
+        if resolved is not None:
+            command[0] = resolved
     completed = subprocess.run(
-        args,
+        command,
         cwd=cwd,
         shell=False,
         check=False,
@@ -34,7 +57,7 @@ def run_tool(args: list[str], cwd: Path | None = None) -> ToolResult:
 
 
 def _version(executable: str, args: list[str]) -> dict[str, str | bool]:
-    resolved = shutil.which(executable)
+    resolved = _resolve_executable(executable)
     if resolved is None:
         return {"available": False, "path": "", "version": ""}
 

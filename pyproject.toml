@@ -17,6 +17,11 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest==8.4.1"]
+cuda = [
+  "nvidia-cublas-cu12==12.4.5.8; platform_system == 'Windows'",
+  "nvidia-cuda-runtime-cu12==12.4.127; platform_system == 'Windows'",
+  "nvidia-cudnn-cu12==9.5.0.50; platform_system == 'Windows'",
+]
 
 [project.scripts]
 pve = "pve.cli:main"

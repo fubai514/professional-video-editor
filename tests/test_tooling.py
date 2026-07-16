@@ -14,12 +14,39 @@ def test_run_tool_passes_argument_list_without_shell():
 
     completed = SimpleNamespace(returncode=0, stdout="ok", stderr="")
 
-    with patch("pve.tooling.subprocess.run", return_value=completed) as mock_run:
+    with (
+        patch("pve.tooling.shutil.which", return_value="ffprobe"),
+        patch("pve.tooling.subprocess.run", return_value=completed) as mock_run,
+    ):
         result = run_tool(["ffprobe", "C:/素材/a b.mp4"])
 
     assert result.stdout == "ok"
     assert mock_run.call_args.kwargs["shell"] is False
     assert mock_run.call_args.args[0] == ["ffprobe", "C:/素材/a b.mp4"]
+
+
+def test_run_tool_uses_verified_bundled_ffmpeg_when_path_lookup_fails(
+    monkeypatch,
+):
+    import pve.tooling as tooling
+
+    completed = SimpleNamespace(returncode=0, stdout="ok", stderr="")
+    monkeypatch.setattr(tooling.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(
+        tooling,
+        "_bundled_executable",
+        lambda name: f"C:/verified/ffmpeg-8.1.2/bin/{name}.exe",
+        raising=False,
+    )
+
+    with patch("pve.tooling.subprocess.run", return_value=completed) as mock_run:
+        result = tooling.run_tool(["ffmpeg", "-version"])
+
+    assert mock_run.call_args.args[0] == [
+        "C:/verified/ffmpeg-8.1.2/bin/ffmpeg.exe",
+        "-version",
+    ]
+    assert result.args == ("ffmpeg", "-version")
 
 
 def test_run_tool_executes_a_real_process_in_the_requested_directory(tmp_path: Path):

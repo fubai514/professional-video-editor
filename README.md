@@ -19,6 +19,8 @@ approve the proposal first.
 - CPython `>=3.12,<3.13` (validated with Python 3.12.7)
 - FFmpeg and ffprobe 8.1.2
 - Optional NVIDIA GPU for local Faster-Whisper inference; CPU is supported
+- CUDA validation: NVIDIA driver 572.47 (CUDA 12.8), CTranslate2 4.8.1,
+  cuBLAS 12.4.5.8, CUDA runtime 12.4.127, and cuDNN 9.5.0.50
 
 The validated Windows archive is the versioned Gyan.dev build linked from
 FFmpeg's official Windows download page:
@@ -30,6 +32,13 @@ FFmpeg's official Windows download page:
 
 Do not substitute an unversioned nightly build. The CLI refuses inspection and
 rendering unless both first version lines identify 8.1.2.
+
+PVE first checks the process PATH. In this validated editable checkout it also
+discovers the exact archive under
+`.tools/ffmpeg-8.1.2/ffmpeg-8.1.2-essentials_build/bin`, so Codex tasks remain
+usable even when a host process contains conflicting Windows `PATH`/`Path`
+entries. A packaged or relocated installation should still use the user PATH
+setup below.
 
 ## Install
 
@@ -55,21 +64,35 @@ pve doctor --json
 python -m pytest tests -v
 ```
 
+For local NVIDIA transcription on Windows, install the pinned optional runtime
+libraries (roughly 1 GB installed/downloaded) and repeat the CUDA smoke test:
+
+```powershell
+python -m pip install -e ".[cuda]"
+pve analyze C:\edits\demo --model tiny --device cuda
+```
+
+PVE registers and preloads the pip-installed CUDA runtime, cuBLAS, and cuDNN
+DLLs before Faster-Whisper initializes. A current NVIDIA display driver is still
+required. CPU-only systems do not need the `cuda` extra.
+
 The project pins Faster-Whisper 1.2.1, PySceneDetect 0.7,
 OpenTimelineIO 0.18.1, MoviePy 2.2.1, Auto-Editor 29.3.1,
-jsonschema 4.25.1, and pytest 8.4.1.
+jsonschema 4.25.1, pytest 8.4.1, and the optional Windows CUDA libraries listed
+above.
 
 Install the personal plugin using the Codex personal-marketplace entry created
 by `plugin-creator`, then start a new Codex task so the refreshed skill index is
 loaded:
 
 ```powershell
-codex plugin add professional-video-editor@personal-plugins
+codex plugin add professional-video-editor@personal
 codex plugin list
 ```
 
-The exact marketplace name may differ; use the value returned by the
-`plugin-creator` marketplace-name helper.
+The validated personal marketplace name is `personal`; if a different
+marketplace file is used, substitute the name returned by the `plugin-creator`
+marketplace-name helper.
 
 ## Model download and CPU/GPU behavior
 
@@ -188,7 +211,8 @@ also runs a real CPU transcription smoke test with the cached `tiny` model.
 
 ```powershell
 python -m pip uninstall professional-video-editor
-codex plugin remove professional-video-editor@personal-plugins
+python -m pip uninstall nvidia-cublas-cu12 nvidia-cuda-runtime-cu12 nvidia-cudnn-cu12
+codex plugin remove professional-video-editor@personal
 ```
 
 Use the actual marketplace name if it differs. Remove the personal marketplace

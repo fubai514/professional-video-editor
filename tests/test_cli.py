@@ -129,6 +129,7 @@ def test_doctor_json_fails_when_a_required_tool_is_missing_or_wrong_version(
 
     with (
         patch("pve.tooling.shutil.which", side_effect=paths.get),
+        patch("pve.tooling._bundled_executable", return_value=None),
         patch("pve.tooling.subprocess.run", side_effect=completed),
     ):
         returncode = main(["doctor", "--json"])
