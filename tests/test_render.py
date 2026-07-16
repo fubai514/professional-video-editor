@@ -103,6 +103,37 @@ def test_render_args_build_approved_crossfades(two_clip_render_spec):
     assert "acrossfade=d=0.5" in graph
 
 
+def test_mixed_straight_then_dissolve_uses_common_video_timebase(
+    two_clip_render_spec,
+):
+    render = _render_module()
+    first, second = two_clip_render_spec["segments"]
+    first["source_range"]["duration"] = 2.0
+    first["output_range"]["duration"] = 2.0
+    second["source_range"]["duration"] = 3.0
+    second["output_range"] = {"start": 2.0, "duration": 3.0}
+    second["transition"] = {"name": "dissolve", "duration": 1.0}
+    third = {
+        **second,
+        "source_id": "source-002",
+        "source_url": "C:/素材/third 60fps.mp4",
+        "source_range": {"start": 0.0, "duration": 2.0},
+        "output_range": {"start": 4.0, "duration": 2.0},
+        "transition": None,
+    }
+    two_clip_render_spec["segments"].append(third)
+
+    graph = _filter_graph(render.build_render_args(two_clip_render_spec))
+    branches = graph.split(";")
+
+    for label in ("v0", "v1", "v2"):
+        branch = next(item for item in branches if item.endswith(f"[{label}]"))
+        assert branch.endswith(f",settb=AVTB[{label}]")
+    assert graph.count("settb=AVTB") == 3
+    assert "[v0][v1]concat=n=2:v=1:a=0[vc1]" in graph
+    assert "[vc1][v2]xfade=transition=fade:duration=1:offset=4[vc2]" in graph
+
+
 def test_subtitle_path_is_filter_escaped_without_shell_quotes(two_clip_render_spec):
     render = _render_module()
     two_clip_render_spec["segments"][0]["caption_source"] = (
@@ -364,6 +395,39 @@ def test_failed_render_preserves_existing_output_and_stderr(
     assert (project / "logs" / "render-pass2-stderr.txt").read_text("utf-8") == "encoder exploded 素材"
     assert not (project / "stages" / "render.json").exists()
     assert not list(output.parent.glob(".*.tmp*.mp4"))
+
+
+def test_zero_byte_cached_render_is_not_reused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    render = _render_module()
+    project = tmp_path / "project"
+    _write_render_project(project)
+    calls: list[list[str]] = []
+    measurement = {
+        "input_i": "-20",
+        "input_tp": "-4",
+        "input_lra": "5",
+        "input_thresh": "-30",
+        "target_offset": "0",
+    }
+
+    def runner(args: list[str]) -> ToolResult:
+        calls.append(args)
+        if args[-2:] == ["null", "-"]:
+            return ToolResult(tuple(args), 0, "", json.dumps(measurement))
+        Path(args[-1]).write_bytes(b"fresh-render")
+        return ToolResult(tuple(args), 0, "", "")
+
+    monkeypatch.setattr(render, "run_tool", runner)
+    output = render.render_project(project)
+    output.write_bytes(b"")
+
+    returned = render.render_project(project)
+
+    assert returned == output
+    assert output.read_bytes() == b"fresh-render"
+    assert len(calls) == 4
 
 
 def test_auto_encoder_uses_nvenc_only_when_ffmpeg_lists_it(

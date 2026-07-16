@@ -101,6 +101,7 @@ def _append_segment_filters(
     caption = segment.get("caption_source")
     if isinstance(caption, str) and caption:
         video_filters.append(f"subtitles=filename={_filter_escape(caption)}")
+    video_filters.append("settb=AVTB")
     video_label = f"v{segment_index}"
     graph.append(f"[{input_index}:v]{','.join(video_filters)}[{video_label}]")
 
@@ -409,6 +410,13 @@ def _run_checked(project_dir: Path, number: int, args: list[str]) -> ToolResult:
     return result
 
 
+def _is_nonzero_regular_file(path: Path) -> bool:
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
 def render_project(project_dir: Path, dry_run: bool = False) -> Path | list[str]:
     """Render a valid spec bound to an intact approved proposal."""
     project_dir = project_dir.resolve()
@@ -436,7 +444,9 @@ def render_project(project_dir: Path, dry_run: bool = False) -> Path | list[str]
         "proposal:approved": str(approved["approval_sha256"]),
         "tool:ffmpeg": ffmpeg_build,
     }
-    if stage_is_current(project_dir, "render", inputs):
+    if stage_is_current(project_dir, "render", inputs) and _is_nonzero_regular_file(
+        output
+    ):
         return output
     (project_dir / "stages" / "render.json").unlink(missing_ok=True)
 
