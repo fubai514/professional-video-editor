@@ -56,14 +56,44 @@
           "video_transforms": {
             "type": "array",
             "items": {
-              "type": "object",
-              "required": ["name", "width", "height"],
-              "properties": {
-                "name": {"const": "scale"},
-                "width": {"type": "integer", "minimum": 1},
-                "height": {"type": "integer", "minimum": 1}
-              },
-              "additionalProperties": false
+              "oneOf": [
+                {
+                  "type": "object",
+                  "required": ["name", "width", "height"],
+                  "properties": {
+                    "name": {"const": "scale"},
+                    "width": {"type": "integer", "minimum": 1},
+                    "height": {"type": "integer", "minimum": 1}
+                  },
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "required": ["name", "duration"],
+                  "properties": {
+                    "name": {"enum": ["fade-in", "fade-out", "fade-to-black"]},
+                    "duration": {"type": "number", "exclusiveMinimum": 0}
+                  },
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "required": ["name", "time_range"],
+                  "properties": {
+                    "name": {"const": "freeze-frame"},
+                    "time_range": {
+                      "type": "object",
+                      "required": ["start", "duration"],
+                      "properties": {
+                        "start": {"type": "number", "minimum": 0},
+                        "duration": {"type": "number", "exclusiveMinimum": 0}
+                      },
+                      "additionalProperties": false
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              ]
             }
           },
           "audio_gain": {"type": "number"},

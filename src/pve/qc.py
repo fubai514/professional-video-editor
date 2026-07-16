@@ -16,8 +16,7 @@ from typing import Callable
 from jsonschema import Draft202012Validator
 
 from .analyze import parse_blackdetect, parse_freezedetect, parse_loudnorm
-from .atomic import stage_is_current, write_json, write_stage
-from .proposal import proposal_sha256
+from .proposal import ProposalNotApproved, require_approved
 from .render import file_sha256
 from .tooling import ToolResult, run_tool
 
@@ -40,7 +39,11 @@ _SRT_TIME = re.compile(
     r"^(?P<start>\d{1,2}:\d{2}:\d{2}[,.]\d{3})\s*-->\s*"
     r"(?P<end>\d{1,2}:\d{2}:\d{2}[,.]\d{3})(?P<settings>.*)$"
 )
-_PERCENT_SETTING = re.compile(r"(?:^|\s)(position|line):(-?\d+(?:\.\d+)?)%")
+_PERCENT_SETTING = re.compile(
+    r"(?:^|\s)(position|line|size):(-?\d+(?:\.\d+)?)%"
+)
+_ALIGN_SETTING = re.compile(r"(?:^|\s)align:(start|center|end)(?:\s|$)")
+_FLOAT_EPSILON = 1e-9
 
 
 class QCExecutionError(RuntimeError):
@@ -52,6 +55,18 @@ def _finite_number(value: object) -> bool:
         isinstance(value, (int, float))
         and not isinstance(value, bool)
         and math.isfinite(float(value))
+    )
+
+
+def _at_most(value: float, limit: float) -> bool:
+    return value <= limit or math.isclose(
+        value, limit, rel_tol=0.0, abs_tol=_FLOAT_EPSILON
+    )
+
+
+def _at_least(value: float, limit: float) -> bool:
+    return value >= limit or math.isclose(
+        value, limit, rel_tol=0.0, abs_tol=_FLOAT_EPSILON
     )
 
 
@@ -74,19 +89,34 @@ def qc_passes(report: dict[str, object]) -> bool:
     subtitles = checks.get("subtitle_errors")
     return (
         checks.get("decodable") is True
-        and abs(float(checks["duration_drift_seconds"]))
-        <= float(checks["duration_tolerance_seconds"])
-        and abs(float(checks["av_start_drift_seconds"]))
-        <= QC_THRESHOLDS["av_start_drift_seconds"]
-        and QC_THRESHOLDS["integrated_lufs_min"]
-        <= float(checks["integrated_lufs"])
-        <= QC_THRESHOLDS["integrated_lufs_max"]
-        and float(checks["true_peak_dbtp"])
-        <= QC_THRESHOLDS["true_peak_dbtp_max"]
-        and float(checks["unexpected_black_seconds"])
-        <= QC_THRESHOLDS["unexpected_black_seconds_max"]
-        and float(checks["unexpected_freeze_seconds"])
-        <= QC_THRESHOLDS["unexpected_freeze_seconds_max"]
+        and _at_most(
+            abs(float(checks["duration_drift_seconds"])),
+            float(checks["duration_tolerance_seconds"]),
+        )
+        and _at_most(
+            abs(float(checks["av_start_drift_seconds"])),
+            QC_THRESHOLDS["av_start_drift_seconds"],
+        )
+        and _at_least(
+            float(checks["integrated_lufs"]),
+            QC_THRESHOLDS["integrated_lufs_min"],
+        )
+        and _at_most(
+            float(checks["integrated_lufs"]),
+            QC_THRESHOLDS["integrated_lufs_max"],
+        )
+        and _at_most(
+            float(checks["true_peak_dbtp"]),
+            QC_THRESHOLDS["true_peak_dbtp_max"],
+        )
+        and _at_most(
+            float(checks["unexpected_black_seconds"]),
+            QC_THRESHOLDS["unexpected_black_seconds_max"],
+        )
+        and _at_most(
+            float(checks["unexpected_freeze_seconds"]),
+            QC_THRESHOLDS["unexpected_freeze_seconds_max"],
+        )
         and isinstance(subtitles, list)
         and not subtitles
     )
@@ -125,6 +155,30 @@ def _write_text(path: Path, text: str) -> None:
     except BaseException:
         Path(temporary_name).unlink(missing_ok=True)
         raise
+
+
+def _write_json_strict(path: Path, value: object) -> None:
+    _write_text(
+        path,
+        json.dumps(
+            value,
+            ensure_ascii=False,
+            indent=2,
+            allow_nan=False,
+        )
+        + "\n",
+    )
+
+
+def _reject_json_constant(value: str) -> object:
+    raise ValueError(f"non-finite JSON constant is forbidden: {value}")
+
+
+def _read_json_strict(path: Path) -> object:
+    return json.loads(
+        path.read_text(encoding="utf-8"),
+        parse_constant=_reject_json_constant,
+    )
 
 
 def _run_logged(
@@ -209,9 +263,18 @@ def _parse_probe(raw: str) -> dict[str, float]:
             None,
         )
         duration = _positive_float(payload["format"]["duration"], "duration")
-        frame_rate = _fraction(
-            video.get("avg_frame_rate") or video.get("r_frame_rate")
-        )
+        frame_rate = None
+        for candidate in (
+            video.get("avg_frame_rate"),
+            video.get("r_frame_rate"),
+        ):
+            try:
+                frame_rate = _fraction(candidate)
+                break
+            except QCExecutionError:
+                continue
+        if frame_rate is None:
+            raise QCExecutionError("ffprobe returned no valid video frame rate")
         video_start = _start_time(video)
         audio_start = _start_time(audio) if isinstance(audio, dict) else video_start
     except QCExecutionError:
@@ -263,17 +326,55 @@ def _range(value: object, *, base: float = 0.0) -> dict[str, float] | None:
 
 
 def _declared_effect_ranges(
+    approved: dict[str, object],
     spec: dict[str, object],
 ) -> dict[str, list[dict[str, float]]]:
-    """Collect only explicitly timed render-spec fade/freeze effects."""
+    """Collect effects that match the approved proposal and compiled mapping."""
     allowed: dict[str, list[dict[str, float]]] = {"black": [], "freeze": []}
-    segments = spec.get("segments")
-    if not isinstance(segments, list):
-        return allowed
-    for segment in segments:
-        if not isinstance(segment, dict):
-            continue
-        output_range = segment.get("output_range")
+    approved_segments = approved.get("segments")
+    render_segments = spec.get("segments")
+    if not isinstance(approved_segments, list) or not isinstance(
+        render_segments, list
+    ) or len(approved_segments) != len(render_segments):
+        raise QCExecutionError("render spec segment mapping does not match approved proposal")
+    for index, (approved_segment, render_segment) in enumerate(
+        zip(approved_segments, render_segments, strict=True)
+    ):
+        if not isinstance(approved_segment, dict) or not isinstance(
+            render_segment, dict
+        ):
+            raise QCExecutionError("render spec segment mapping is not an object")
+        approved_transforms = approved_segment.get("video_transforms", [])
+        render_transforms = render_segment.get("video_transforms", [])
+        source_range = render_segment.get("source_range")
+        try:
+            mapping_matches = (
+                render_segment.get("source_id") == approved_segment.get("source_id")
+                and isinstance(source_range, dict)
+                and math.isclose(
+                    float(source_range["start"]),
+                    float(approved_segment["source_in"]),
+                    rel_tol=0.0,
+                    abs_tol=_FLOAT_EPSILON,
+                )
+                and math.isclose(
+                    float(source_range["duration"]),
+                    float(approved_segment["source_out"])
+                    - float(approved_segment["source_in"]),
+                    rel_tol=0.0,
+                    abs_tol=_FLOAT_EPSILON,
+                )
+                and render_transforms == approved_transforms
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise QCExecutionError(
+                f"render spec segment {index} mapping is invalid: {exc}"
+            ) from exc
+        if not mapping_matches:
+            raise QCExecutionError(
+                f"render spec segment {index} does not match approved proposal"
+            )
+        output_range = render_segment.get("output_range")
         output_start = (
             float(output_range.get("start", 0.0))
             if isinstance(output_range, dict)
@@ -284,21 +385,24 @@ def _declared_effect_ranges(
             if isinstance(output_range, dict)
             else 0.0
         )
-        transforms = segment.get("video_transforms")
+        transforms = approved_transforms
         if not isinstance(transforms, list):
-            continue
+            raise QCExecutionError("approved proposal video_transforms is not an array")
         for effect in transforms:
             if not isinstance(effect, dict):
                 continue
             name = str(effect.get("name", "")).lower()
             category = None
-            if name in {"fade", "fade-in", "fade-out", "fade-to-black"}:
+            if name in {"fade-in", "fade-out", "fade-to-black"}:
                 category = "black"
-            elif name in {"freeze", "freeze-frame"}:
+            elif name == "freeze-frame":
                 category = "freeze"
             if category is None:
                 continue
-            explicit = _range(effect.get("time_range"))
+            explicit = _range(
+                effect.get("time_range"),
+                base=output_start if name == "freeze-frame" else 0.0,
+            )
             if explicit is None and _finite_number(effect.get("duration")):
                 duration = float(effect["duration"])
                 if duration > 0:
@@ -391,6 +495,9 @@ def _parse_srt(path: Path, track: str, base: float) -> tuple[list[dict[str, obje
         }
         for setting, raw_value in _PERCENT_SETTING.findall(match.group("settings")):
             cue[f"{setting}_percent"] = float(raw_value)
+        alignment = _ALIGN_SETTING.search(match.group("settings"))
+        if alignment is not None:
+            cue["align"] = alignment.group(1)
         cues.append(cue)
     return cues, errors
 
@@ -462,6 +569,37 @@ def validate_subtitle_cues(
                         cue,
                     )
                 )
+        lines = str(cue.get("text", "")).splitlines() or [""]
+        estimated_width = min(
+            90.0,
+            max(8.0, max(len(line) for line in lines) * 2.5),
+        )
+        width = float(cue.get("size_percent", estimated_width))
+        height = max(8.0, len(lines) * 8.0)
+        position = float(cue.get("position_percent", 50.0))
+        line_position = float(cue.get("line_percent", 90.0))
+        align = str(cue.get("align", "center"))
+        if align == "start":
+            left, right = position, position + width
+        elif align == "end":
+            left, right = position - width, position
+        else:
+            left, right = position - width / 2, position + width / 2
+        top, bottom = line_position - height, line_position
+        safe_max = 100.0 - safe_margin_percent
+        if (
+            not _at_least(left, safe_margin_percent)
+            or not _at_most(right, safe_max)
+            or not _at_least(top, safe_margin_percent)
+            or not _at_most(bottom, safe_max)
+        ):
+            errors.append(
+                _subtitle_error(
+                    "unsafe-box",
+                    "caption cue box crosses the configured safe area",
+                    cue,
+                )
+            )
     return errors
 
 
@@ -504,30 +642,38 @@ def _findings(checks: dict[str, object]) -> list[dict[str, object]]:
     findings: list[dict[str, object]] = []
     if checks["decodable"] is not True:
         findings.append(_finding("decode-failed", "full decode did not reach EOF"))
-    if abs(float(checks["duration_drift_seconds"])) > float(
-        checks["duration_tolerance_seconds"]
+    if not _at_most(
+        abs(float(checks["duration_drift_seconds"])),
+        float(checks["duration_tolerance_seconds"]),
     ):
         findings.append(_finding("duration-drift", "render duration drift exceeds tolerance"))
-    if abs(float(checks["av_start_drift_seconds"])) > QC_THRESHOLDS[
-        "av_start_drift_seconds"
-    ]:
+    if not _at_most(
+        abs(float(checks["av_start_drift_seconds"])),
+        QC_THRESHOLDS["av_start_drift_seconds"],
+    ):
         findings.append(_finding("av-start-drift", "audio/video starts differ by more than 50 ms"))
-    loudness = float(checks["integrated_lufs"])
-    if not QC_THRESHOLDS["integrated_lufs_min"] <= loudness <= QC_THRESHOLDS[
-        "integrated_lufs_max"
-    ]:
+    loudness = checks["integrated_lufs"]
+    if not _finite_number(loudness) or not (
+        _at_least(float(loudness), QC_THRESHOLDS["integrated_lufs_min"])
+        and _at_most(float(loudness), QC_THRESHOLDS["integrated_lufs_max"])
+    ):
         findings.append(_finding("integrated-loudness", "integrated loudness is outside the web range"))
-    if float(checks["true_peak_dbtp"]) > QC_THRESHOLDS["true_peak_dbtp_max"]:
+    peak = checks["true_peak_dbtp"]
+    if not _finite_number(peak) or not _at_most(
+        float(peak), QC_THRESHOLDS["true_peak_dbtp_max"]
+    ):
         findings.append(_finding("true-peak", "true peak exceeds -1.0 dBTP"))
     black = checks["unexpected_black_intervals"]
-    if float(checks["unexpected_black_seconds"]) > QC_THRESHOLDS[
-        "unexpected_black_seconds_max"
-    ]:
+    if not _at_most(
+        float(checks["unexpected_black_seconds"]),
+        QC_THRESHOLDS["unexpected_black_seconds_max"],
+    ):
         findings.append(_finding("unexpected-black", "unexpected black interval exceeds 250 ms", black))
     freezes = checks["unexpected_freeze_intervals"]
-    if float(checks["unexpected_freeze_seconds"]) > QC_THRESHOLDS[
-        "unexpected_freeze_seconds_max"
-    ]:
+    if not _at_most(
+        float(checks["unexpected_freeze_seconds"]),
+        QC_THRESHOLDS["unexpected_freeze_seconds_max"],
+    ):
         findings.append(_finding("unexpected-freeze", "unexpected freeze interval exceeds one second", freezes))
     for error in checks["subtitle_errors"]:
         findings.append(
@@ -543,6 +689,12 @@ def _findings(checks: dict[str, object]) -> list[dict[str, object]]:
 def _markdown(report: dict[str, object]) -> str:
     checks = report["checks"]
     findings = report["findings"]
+    loudness = checks["integrated_lufs"]
+    loudness_text = (
+        f"{float(loudness):.2f} LUFS" if _finite_number(loudness) else "unavailable"
+    )
+    peak = checks["true_peak_dbtp"]
+    peak_text = f"{float(peak):.2f} dBTP" if _finite_number(peak) else "unavailable"
     lines = [
         "# QC Report",
         "",
@@ -551,8 +703,8 @@ def _markdown(report: dict[str, object]) -> str:
         f"Render: `{report['render']['path']}`",
         f"Duration drift: {checks['duration_drift_seconds']:.6f} s",
         f"A/V start drift: {checks['av_start_drift_seconds']:.6f} s",
-        f"Integrated loudness: {checks['integrated_lufs']:.2f} LUFS",
-        f"True peak: {checks['true_peak_dbtp']:.2f} dBTP",
+        f"Integrated loudness: {loudness_text}",
+        f"True peak: {peak_text}",
         "",
         "## Findings",
         "",
@@ -568,26 +720,102 @@ def _markdown(report: dict[str, object]) -> str:
 def _valid_cached_report(
     project_dir: Path,
     inputs: dict[str, str],
+    render_path: Path,
     render_hash: str,
     profile_hash: str,
+    allowed: dict[str, list[dict[str, float]]],
 ) -> dict[str, object] | None:
     report_path = project_dir / "qc" / "qc-report.json"
     summary_path = project_dir / "qc" / "qc-report.md"
+    stage_path = project_dir / "stages" / "qc.json"
+    expected_outputs = {
+        "report": str(report_path),
+        "summary": str(summary_path),
+    }
     try:
-        if not stage_is_current(project_dir, "qc", inputs):
+        stage = _read_json_strict(stage_path)
+        if not isinstance(stage, dict) or set(stage) != {
+            "schema_version",
+            "stage",
+            "inputs",
+            "outputs",
+            "output_hashes",
+        }:
             return None
-        if summary_path.stat().st_size <= 0:
+        if (
+            stage.get("schema_version") != "1.0"
+            or stage.get("stage") != "qc"
+            or stage.get("inputs") != inputs
+            or stage.get("outputs") != expected_outputs
+            or not isinstance(stage.get("output_hashes"), dict)
+            or set(stage["output_hashes"]) != {"report", "summary"}
+        ):
             return None
-        report = json.loads(report_path.read_text(encoding="utf-8"))
+        for name, path in (("report", report_path), ("summary", summary_path)):
+            if path.is_symlink() or not path.is_file() or path.stat().st_size <= 0:
+                return None
+            if stage["output_hashes"].get(name) != file_sha256(path):
+                return None
+        report = _read_json_strict(report_path)
         if not isinstance(report, dict):
             return None
         Draft202012Validator(_schema()).validate(report)
-        if report["render"]["sha256"] != render_hash:
+        if report["render"] != {
+            "path": str(render_path),
+            "sha256": render_hash,
+        }:
             return None
         if report["profile"]["sha256"] != profile_hash:
             return None
+        if report["profile"].get("name") != QC_PROFILE["name"] or report[
+            "profile"
+        ].get("thresholds") != QC_THRESHOLDS:
+            return None
+        measurements = report["measurements"]
+        if (
+            measurements.get("allowed_black_ranges") != allowed["black"]
+            or measurements.get("allowed_freeze_ranges") != allowed["freeze"]
+        ):
+            return None
+        unexpected_black = _unexpected_ranges(
+            measurements["black_intervals"], allowed["black"]
+        )
+        unexpected_freeze = _unexpected_ranges(
+            measurements["freeze_intervals"], allowed["freeze"]
+        )
+        expected_checks: dict[str, object] = {
+            "decodable": measurements["decode_returncode"] == 0,
+            "duration_drift_seconds": measurements["duration_seconds"]
+            - measurements["expected_duration_seconds"],
+            "duration_tolerance_seconds": max(
+                QC_THRESHOLDS["duration_floor_seconds"],
+                1.0 / measurements["frame_rate"],
+            ),
+            "av_start_drift_seconds": abs(
+                measurements["audio_start_seconds"]
+                - measurements["video_start_seconds"]
+            ),
+            "integrated_lufs": measurements["integrated_lufs"],
+            "true_peak_dbtp": measurements["true_peak_dbtp"],
+            "unexpected_black_seconds": max(
+                (item["duration"] for item in unexpected_black), default=0.0
+            ),
+            "unexpected_black_intervals": unexpected_black,
+            "unexpected_freeze_seconds": max(
+                (item["duration"] for item in unexpected_freeze), default=0.0
+            ),
+            "unexpected_freeze_intervals": unexpected_freeze,
+            "subtitle_errors": measurements["subtitles"]["errors"],
+        }
+        if report["checks"] != expected_checks:
+            return None
+        expected_findings = _findings(expected_checks)
         expected_status = "passed" if qc_passes(report) else "failed"
-        if report["status"] != expected_status:
+        if (
+            report["status"] != expected_status
+            or report["findings"] != expected_findings
+            or summary_path.read_text(encoding="utf-8") != _markdown(report)
+        ):
             return None
         return report
     except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
@@ -608,37 +836,35 @@ def qc_render(
     if not render_path.is_file():
         raise QCExecutionError(f"rendered file does not exist: {render_path}")
     try:
-        approved = json.loads(
-            (project_dir / "timeline" / "proposal-approved.json").read_text(
-                encoding="utf-8"
-            )
-        )
+        approved = require_approved(project_dir)
         spec = json.loads(
             (project_dir / "timeline" / "render-spec.json").read_text(
                 encoding="utf-8"
             )
         )
-        if not isinstance(approved, dict) or approved.get("status") != "approved":
-            raise QCExecutionError("QC requires an approved proposal")
-        if approved.get("approval_sha256") != proposal_sha256(approved):
-            raise QCExecutionError("approved proposal hash does not match")
         if not isinstance(spec, dict) or spec.get("proposal_sha256") != approved.get(
             "approval_sha256"
         ):
             raise QCExecutionError("render spec is not bound to the approved proposal")
     except QCExecutionError:
         raise
-    except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
+    except (
+        OSError,
+        ProposalNotApproved,
+        TypeError,
+        ValueError,
+        json.JSONDecodeError,
+    ) as exc:
         raise QCExecutionError(f"QC project inputs could not be parsed: {exc}") from exc
 
     render_hash = file_sha256(render_path)
-    allowed = _declared_effect_ranges(spec)
+    allowed = _declared_effect_ranges(approved, spec)
     profile_hash = _canonical_hash(
         {"profile": QC_PROFILE, "declared_effect_ranges": allowed}
     )
     inputs = {"render:sha256": render_hash, "qc:profile": profile_hash}
     cached = _valid_cached_report(
-        project_dir, inputs, render_hash, profile_hash
+        project_dir, inputs, render_path, render_hash, profile_hash, allowed
     )
     if cached is not None:
         return cached
@@ -737,15 +963,27 @@ def qc_render(
 
     try:
         loudness = parse_loudnorm(loudness_result.stderr)
+        if not loudness:
+            raise ValueError("loudnorm JSON measurement object was not found")
         integrated = loudness.get("input_i")
         true_peak = loudness.get("input_tp")
-        if not (_finite_number(integrated) and _finite_number(true_peak)):
-            raise ValueError("loudnorm JSON lacks finite input_i/input_tp")
+        integrated = float(integrated) if _finite_number(integrated) else None
+        true_peak = float(true_peak) if _finite_number(true_peak) else None
         black = parse_blackdetect(visual_black.stderr)
         freezes = parse_freezedetect(visual_freeze.stderr)
-        if "black_start" in visual_black.stderr and not black:
+        black_starts = visual_black.stderr.count("black_start:")
+        black_ends = visual_black.stderr.count("black_end:")
+        black_durations = visual_black.stderr.count("black_duration:")
+        if not (
+            black_starts == black_ends == black_durations == len(black)
+        ):
             raise ValueError("blackdetect log contains an incomplete interval")
-        if "freeze_start" in visual_freeze.stderr and not freezes:
+        freeze_starts = visual_freeze.stderr.count("freeze_start:")
+        freeze_ends = visual_freeze.stderr.count("freeze_end:")
+        freeze_durations = visual_freeze.stderr.count("freeze_duration:")
+        if not (
+            freeze_starts == freeze_ends == freeze_durations == len(freezes)
+        ):
             raise ValueError("freezedetect log contains an incomplete interval")
     except (TypeError, ValueError, OverflowError) as exc:
         raise QCExecutionError(f"FFmpeg QC output parse crashed: {exc}") from exc
@@ -765,8 +1003,8 @@ def qc_render(
         "av_start_drift_seconds": abs(
             probe["audio_start_seconds"] - probe["video_start_seconds"]
         ),
-        "integrated_lufs": float(integrated),
-        "true_peak_dbtp": float(true_peak),
+        "integrated_lufs": integrated,
+        "true_peak_dbtp": true_peak,
         "unexpected_black_seconds": max(
             (item["duration"] for item in unexpected_black), default=0.0
         ),
@@ -789,6 +1027,9 @@ def qc_render(
         "measurements": {
             **probe,
             "expected_duration_seconds": expected_duration,
+            "decode_returncode": decode_result.returncode,
+            "integrated_lufs": integrated,
+            "true_peak_dbtp": true_peak,
             "black_intervals": black,
             "freeze_intervals": freezes,
             "allowed_black_ranges": allowed["black"],
@@ -807,12 +1048,19 @@ def qc_render(
 
     report_path = project_dir / "qc" / "qc-report.json"
     summary_path = project_dir / "qc" / "qc-report.md"
-    write_json(report_path, report)
+    _write_json_strict(report_path, report)
     _write_text(summary_path, _markdown(report))
-    write_stage(
-        project_dir,
-        "qc",
-        inputs,
-        {"report": str(report_path), "summary": str(summary_path)},
+    _write_json_strict(
+        project_dir / "stages" / "qc.json",
+        {
+            "schema_version": "1.0",
+            "stage": "qc",
+            "inputs": inputs,
+            "outputs": {"report": str(report_path), "summary": str(summary_path)},
+            "output_hashes": {
+                "report": file_sha256(report_path),
+                "summary": file_sha256(summary_path),
+            },
+        },
     )
     return report

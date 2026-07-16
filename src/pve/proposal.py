@@ -107,11 +107,68 @@ def _structured_effect_errors(
         for transform_index, transform in enumerate(transforms):
             if not isinstance(transform, dict):
                 continue
+            name = transform.get("name")
+            allowed_fields = {
+                "scale": {"name", "width", "height"},
+                "fade-in": {"name", "duration"},
+                "fade-out": {"name", "duration"},
+                "fade-to-black": {"name", "duration"},
+                "freeze-frame": {"name", "time_range"},
+            }.get(str(name), {"name"})
+            for unexpected in sorted(set(transform) - allowed_fields):
+                errors.append(
+                    f"segments[{segment_index}].video_transforms"
+                    f"[{transform_index}].{unexpected} is unexpected"
+                )
             for field in ("width", "height"):
                 if field in transform and not _finite_number(transform[field]):
                     errors.append(
                         f"segments[{segment_index}].video_transforms"
                         f"[{transform_index}].{field} must be finite"
+                    )
+            if name in {"fade-in", "fade-out", "fade-to-black"}:
+                duration = transform.get("duration")
+                if not (_finite_number(duration) and float(duration) > 0):
+                    errors.append(
+                        f"segments[{segment_index}].video_transforms"
+                        f"[{transform_index}].duration must be finite and positive"
+                    )
+                elif _finite_number(segment.get("source_in")) and _finite_number(
+                    segment.get("source_out")
+                ) and float(duration) > (
+                    float(segment["source_out"]) - float(segment["source_in"])
+                ):
+                    errors.append(
+                        f"segments[{segment_index}].video_transforms"
+                        f"[{transform_index}].duration exceeds segment duration"
+                    )
+            if name == "freeze-frame":
+                time_range = transform.get("time_range")
+                start = time_range.get("start") if isinstance(time_range, dict) else None
+                duration = (
+                    time_range.get("duration") if isinstance(time_range, dict) else None
+                )
+                if not (_finite_number(start) and float(start) >= 0):
+                    errors.append(
+                        f"segments[{segment_index}].video_transforms"
+                        f"[{transform_index}].time_range.start must be finite and nonnegative"
+                    )
+                if not (_finite_number(duration) and float(duration) > 0):
+                    errors.append(
+                        f"segments[{segment_index}].video_transforms"
+                        f"[{transform_index}].time_range.duration must be finite and positive"
+                    )
+                if (
+                    _finite_number(start)
+                    and _finite_number(duration)
+                    and _finite_number(segment.get("source_in"))
+                    and _finite_number(segment.get("source_out"))
+                    and float(start) + float(duration)
+                    > float(segment["source_out"]) - float(segment["source_in"])
+                ):
+                    errors.append(
+                        f"segments[{segment_index}].video_transforms"
+                        f"[{transform_index}].time_range exceeds segment duration"
                     )
     return errors
 

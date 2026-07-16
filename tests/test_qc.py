@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from jsonschema import Draft202012Validator
 
+from pve.models import MediaSource, ProjectManifest
 from pve.proposal import proposal_sha256
 from pve.tooling import ToolResult
 
@@ -76,6 +77,33 @@ def _write_qc_project(tmp_path: Path) -> tuple[Path, Path]:
     project = tmp_path / "QC 项目"
     for name in ("timeline", "qc", "logs", "stages", "renders"):
         (project / name).mkdir(parents=True, exist_ok=True)
+    source = project / "source.mp4"
+    source.write_bytes(b"immutable source")
+    manifest = ProjectManifest(
+        schema_version="1.0",
+        project_id="00000000-0000-0000-0000-000000000009",
+        created_at="2026-07-15T00:00:00+00:00",
+        sources=(MediaSource("source-001", str(source), "0" * 64),),
+        tool_versions={"ffmpeg": "pending", "ffprobe": "pending"},
+    )
+    (project / "analysis").mkdir()
+    (project / "manifest.json").write_text(
+        json.dumps(manifest.to_dict()), encoding="utf-8"
+    )
+    (project / "analysis" / "media.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "sources": [
+                    {
+                        "source_id": "source-001",
+                        "probe": {"duration_seconds": 10.0},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
     approved = {
         "schema_version": "1.0",
         "status": "approved",
@@ -83,7 +111,16 @@ def _write_qc_project(tmp_path: Path) -> tuple[Path, Path]:
         "platform": "web",
         "aspect_ratio": "16:9",
         "target_duration_seconds": 2.0,
-        "segments": [],
+        "segments": [
+            {
+                "source_id": "source-001",
+                "source_in": 0.0,
+                "source_out": 2.0,
+                "track": "V1",
+                "destination_order": 0,
+                "reason": "QC fixture",
+            }
+        ],
         "audio": {},
         "captions": {},
         "color": {},
@@ -114,7 +151,7 @@ def _write_qc_project(tmp_path: Path) -> tuple[Path, Path]:
         "segments": [
             {
                 "source_id": "source-001",
-                "source_url": "C:/素材/source.mp4",
+                "source_url": str(source),
                 "source_range": {"start": 0.0, "duration": 2.0},
                 "output_range": {"start": 0.0, "duration": 2.0},
                 "transition": None,
@@ -128,6 +165,22 @@ def _write_qc_project(tmp_path: Path) -> tuple[Path, Path]:
         json.dumps(spec), encoding="utf-8"
     )
     return project, render
+
+
+def _set_approved_transforms(
+    project: Path, transforms: list[dict[str, object]]
+) -> tuple[dict[str, object], dict[str, object]]:
+    approved_path = project / "timeline" / "proposal-approved.json"
+    spec_path = project / "timeline" / "render-spec.json"
+    approved = json.loads(approved_path.read_text("utf-8"))
+    approved["segments"][0]["video_transforms"] = transforms
+    approved["approval_sha256"] = proposal_sha256(approved)
+    approved_path.write_text(json.dumps(approved), encoding="utf-8")
+    spec = json.loads(spec_path.read_text("utf-8"))
+    spec["proposal_sha256"] = approved["approval_sha256"]
+    spec["segments"][0]["video_transforms"] = transforms
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    return approved, spec
 
 
 def _probe_json(*, duration: float = 2.0) -> str:
@@ -221,6 +274,23 @@ def test_qc_render_runs_complete_tools_writes_schema_valid_reports_logs_and_stag
     stage = json.loads((project / "stages" / "qc.json").read_text("utf-8"))
     assert set(stage["inputs"]) == {"render:sha256", "qc:profile"}
     assert set(stage["outputs"]) == {"report", "summary"}
+    assert set(stage) == {
+        "schema_version",
+        "stage",
+        "inputs",
+        "outputs",
+        "output_hashes",
+    }
+    assert stage["output_hashes"] == {
+        "report": qc.file_sha256(json_path),
+        "summary": qc.file_sha256(markdown_path),
+    }
+    assert saved["measurements"]["integrated_lufs"] == saved["checks"][
+        "integrated_lufs"
+    ]
+    assert saved["measurements"]["true_peak_dbtp"] == saved["checks"][
+        "true_peak_dbtp"
+    ]
 
 
 def test_qc_render_reuses_only_valid_reports_with_same_render_and_profile(tmp_path: Path):
@@ -246,17 +316,95 @@ def test_qc_render_reuses_only_valid_reports_with_same_render_and_profile(tmp_pa
     assert len(changed_calls) == 5
 
 
+@pytest.mark.parametrize(
+    "tampering",
+    [
+        "seconds",
+        "status",
+        "findings",
+        "nan",
+        "markdown",
+        "empty-markdown",
+        "stage-empty-outputs",
+        "stage-wrong-paths",
+        "stage-extra-field",
+        "stage-output-hash",
+    ],
+)
+def test_qc_cache_rejects_cross_inconsistent_or_stale_artifacts(
+    tmp_path: Path, tampering: str
+):
+    qc = _qc_module()
+    project, render = _write_qc_project(tmp_path)
+    qc.qc_render(project, render, runner=_successful_runner([]))
+    report_path = project / "qc" / "qc-report.json"
+    markdown_path = project / "qc" / "qc-report.md"
+    stage_path = project / "stages" / "qc.json"
+    report = json.loads(report_path.read_text("utf-8"))
+    stage = json.loads(stage_path.read_text("utf-8"))
+    if tampering == "seconds":
+        report["checks"]["unexpected_black_seconds"] = 0.0
+        report_path.write_text(json.dumps(report), encoding="utf-8")
+        stage["output_hashes"]["report"] = qc.file_sha256(report_path)
+        stage_path.write_text(json.dumps(stage), encoding="utf-8")
+    elif tampering == "status":
+        report["status"] = "failed"
+        report_path.write_text(json.dumps(report), encoding="utf-8")
+        stage["output_hashes"]["report"] = qc.file_sha256(report_path)
+        stage_path.write_text(json.dumps(stage), encoding="utf-8")
+    elif tampering == "findings":
+        report["findings"] = [
+            {"code": "invented", "message": "stale", "ranges": []}
+        ]
+        report_path.write_text(json.dumps(report), encoding="utf-8")
+        stage["output_hashes"]["report"] = qc.file_sha256(report_path)
+        stage_path.write_text(json.dumps(stage), encoding="utf-8")
+    elif tampering == "nan":
+        raw = report_path.read_text("utf-8").replace(
+            '"duration_drift_seconds": 0.0',
+            '"duration_drift_seconds": NaN',
+        )
+        report_path.write_text(raw, encoding="utf-8")
+        stage["output_hashes"]["report"] = qc.file_sha256(report_path)
+        stage_path.write_text(json.dumps(stage), encoding="utf-8")
+    elif tampering in {"markdown", "empty-markdown"}:
+        markdown_path.write_text(
+            "stale markdown" if tampering == "markdown" else "", encoding="utf-8"
+        )
+        stage["output_hashes"]["summary"] = qc.file_sha256(markdown_path)
+        stage_path.write_text(json.dumps(stage), encoding="utf-8")
+    elif tampering == "stage-empty-outputs":
+        stage["outputs"] = {}
+        stage["output_hashes"] = {}
+        stage_path.write_text(json.dumps(stage), encoding="utf-8")
+    elif tampering == "stage-wrong-paths":
+        stage["outputs"] = {
+            "report": str(project / "manifest.json"),
+            "summary": str(project / "manifest.json"),
+        }
+        stage_path.write_text(json.dumps(stage), encoding="utf-8")
+    elif tampering == "stage-extra-field":
+        stage["unexpected"] = True
+        stage_path.write_text(json.dumps(stage), encoding="utf-8")
+    elif tampering == "stage-output-hash":
+        stage["output_hashes"]["report"] = "0" * 64
+        stage_path.write_text(json.dumps(stage), encoding="utf-8")
+
+    calls: list[list[str]] = []
+    restored = qc.qc_render(project, render, runner=_successful_runner(calls))
+
+    assert len(calls) == 5
+    assert restored["status"] == "passed"
+    assert restored["findings"] == []
+    assert restored["checks"]["unexpected_black_seconds"] == 0.25
+
+
 def test_explicit_effect_declarations_are_part_of_the_qc_profile_hash(tmp_path: Path):
     qc = _qc_module()
     project, render = _write_qc_project(tmp_path)
     first_calls: list[list[str]] = []
     first = qc.qc_render(project, render, runner=_successful_runner(first_calls))
-    spec_path = project / "timeline" / "render-spec.json"
-    spec = json.loads(spec_path.read_text("utf-8"))
-    spec["segments"][0]["video_transforms"] = [
-        {"name": "fade", "time_range": {"start": 0.0, "duration": 0.25}}
-    ]
-    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    _set_approved_transforms(project, [{"name": "fade-in", "duration": 0.25}])
     changed_calls: list[list[str]] = []
 
     second = qc.qc_render(project, render, runner=_successful_runner(changed_calls))
@@ -303,6 +451,95 @@ def test_malformed_detector_event_is_a_parse_crash_not_an_empty_pass(tmp_path: P
     assert not (project / "qc" / "qc-report.json").exists()
 
 
+@pytest.mark.parametrize("detector", ["blackdetect", "freezedetect"])
+def test_complete_interval_followed_by_partial_detector_event_is_a_parse_crash(
+    tmp_path: Path, detector: str
+):
+    qc = _qc_module()
+    project, render = _write_qc_project(tmp_path)
+    successful = _successful_runner([])
+
+    def runner(args):
+        result = successful(args)
+        joined = " ".join(args)
+        if detector == "blackdetect" and "blackdetect=" in joined:
+            return ToolResult(
+                tuple(args),
+                0,
+                "",
+                "black_start:0 black_end:0.25 black_duration:0.25\nblack_start:1",
+            )
+        if detector == "freezedetect" and "freezedetect=" in joined:
+            return ToolResult(
+                tuple(args),
+                0,
+                "",
+                "lavfi.freezedetect.freeze_start: 0\n"
+                "lavfi.freezedetect.freeze_duration: 1\n"
+                "lavfi.freezedetect.freeze_end: 1\n"
+                "lavfi.freezedetect.freeze_start: 2",
+            )
+        return result
+
+    with pytest.raises(qc.QCExecutionError, match="incomplete interval"):
+        qc.qc_render(project, render, runner=runner)
+
+
+def test_ffprobe_falls_back_to_valid_real_rate_when_average_is_zero_over_zero():
+    qc = _qc_module()
+    payload = json.loads(_probe_json())
+    payload["streams"][0]["avg_frame_rate"] = "0/0"
+    payload["streams"][0]["r_frame_rate"] = "30000/1001"
+
+    parsed = qc._parse_probe(json.dumps(payload))
+
+    assert parsed["frame_rate"] == pytest.approx(30000 / 1001)
+
+
+def test_silent_loudnorm_negative_infinity_is_a_completed_failed_qc(tmp_path: Path):
+    qc = _qc_module()
+    project, render = _write_qc_project(tmp_path)
+    successful = _successful_runner([])
+
+    def runner(args):
+        result = successful(args)
+        if "loudnorm=" in " ".join(args):
+            return ToolResult(
+                tuple(args),
+                0,
+                "",
+                _loudness_json(integrated=float("-inf"), peak=float("-inf")),
+            )
+        return result
+
+    report = qc.qc_render(project, render, runner=runner)
+
+    assert report["status"] == "failed"
+    assert report["checks"]["integrated_lufs"] is None
+    assert report["checks"]["true_peak_dbtp"] is None
+    assert qc.qc_passes(report) is False
+    assert "unavailable" in (project / "qc" / "qc-report.md").read_text("utf-8")
+    assert "Infinity" not in (project / "qc" / "qc-report.json").read_text("utf-8")
+
+
+def test_float_artifacts_at_inclusive_thresholds_do_not_fail_qc():
+    qc = _qc_module()
+    report = _passing_report()
+    report["checks"].update(
+        {
+            "duration_drift_seconds": 2.1 - 2.0,
+            "duration_tolerance_seconds": 0.1,
+            "av_start_drift_seconds": 0.05000000000000001,
+            "unexpected_black_seconds": 0.25000000000000006,
+            "unexpected_freeze_seconds": 1.0000000000000002,
+        }
+    )
+
+    assert qc.qc_passes(report) is True
+    report["checks"]["unexpected_black_seconds"] = 0.2500001
+    assert qc.qc_passes(report) is False
+
+
 def test_completed_decode_failure_is_a_failed_report_not_an_execution_crash(tmp_path: Path):
     qc = _qc_module()
     project, render = _write_qc_project(tmp_path)
@@ -338,17 +575,80 @@ def test_only_matching_declared_fade_and_freeze_effects_exempt_findings(tmp_path
     project, _render = _write_qc_project(tmp_path)
     spec_path = project / "timeline" / "render-spec.json"
     spec = json.loads(spec_path.read_text("utf-8"))
-    spec["segments"][0]["video_transforms"] = [
-        {"name": "fade", "time_range": {"start": 0.0, "duration": 0.4}},
+    transforms = [
+        {"name": "fade-in", "duration": 0.4},
         {"name": "freeze-frame", "time_range": {"start": 1.0, "duration": 0.5}},
     ]
+    approved, spec = _set_approved_transforms(project, transforms)
 
-    allowed = qc._declared_effect_ranges(spec)
+    allowed = qc._declared_effect_ranges(approved, spec)
 
     assert allowed == {
         "black": [{"start": 0.0, "end": 0.4}],
         "freeze": [{"start": 1.0, "end": 1.5}],
     }
+
+
+def test_spec_only_effect_tampering_is_rejected_before_tools_run(tmp_path: Path):
+    qc = _qc_module()
+    project, render = _write_qc_project(tmp_path)
+    spec_path = project / "timeline" / "render-spec.json"
+    spec = json.loads(spec_path.read_text("utf-8"))
+    spec["segments"][0]["video_transforms"] = [
+        {"name": "fade-in", "duration": 0.5}
+    ]
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+
+    with pytest.raises(qc.QCExecutionError, match="approved proposal"):
+        qc.qc_render(
+            project,
+            render,
+            runner=lambda _args: pytest.fail("tampered spec ran tools"),
+        )
+
+
+def test_freeze_time_range_is_segment_local_and_offsets_second_segment():
+    qc = _qc_module()
+    transform = {
+        "name": "freeze-frame",
+        "time_range": {"start": 0.5, "duration": 0.25},
+    }
+    approved = {
+        "segments": [
+            {
+                "source_id": "one",
+                "source_in": 0.0,
+                "source_out": 2.0,
+                "video_transforms": [],
+            },
+            {
+                "source_id": "two",
+                "source_in": 0.0,
+                "source_out": 2.0,
+                "video_transforms": [transform],
+            },
+        ]
+    }
+    spec = {
+        "segments": [
+            {
+                "source_id": "one",
+                "source_range": {"start": 0.0, "duration": 2.0},
+                "output_range": {"start": 0.0, "duration": 2.0},
+                "video_transforms": [],
+            },
+            {
+                "source_id": "two",
+                "source_range": {"start": 0.0, "duration": 2.0},
+                "output_range": {"start": 2.0, "duration": 2.0},
+                "video_transforms": [transform],
+            },
+        ]
+    }
+
+    assert qc._declared_effect_ranges(approved, spec)["freeze"] == [
+        {"start": 2.5, "end": 2.75}
+    ]
 
 
 def test_caption_validation_reports_cue_identity_and_affected_time_ranges():
@@ -378,8 +678,30 @@ def test_caption_validation_reports_cue_identity_and_affected_time_ranges():
         "overlap",
         "too-many-lines",
         "unsafe-margin",
+        "unsafe-box",
     }
     assert all("cue_id" in error and "range" in error for error in errors)
+
+
+def test_caption_anchor_inside_margin_fails_when_its_box_crosses_safe_edge():
+    qc = _qc_module()
+    cue = {
+        "id": "box-1",
+        "track": "captions",
+        "start": 1.0,
+        "end": 2.0,
+        "text": "wide caption",
+        "position_percent": 5.0,
+        "size_percent": 20.0,
+        "align": "center",
+        "line_percent": 90.0,
+    }
+
+    errors = qc.validate_subtitle_cues([cue], safe_margin_percent=5.0)
+
+    box = next(error for error in errors if error["code"] == "unsafe-box")
+    assert box["cue_id"] == "box-1"
+    assert box["range"] == {"start": 1.0, "end": 2.0}
 
 
 def test_no_caption_sources_produce_a_deterministic_empty_caption_result(tmp_path: Path):

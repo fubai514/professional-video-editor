@@ -294,6 +294,36 @@ def test_structured_editing_fields_pass_through_real_approval_gate(
     assert render["segments"][0]["audio_gain"] == -3.5
 
 
+def test_timed_qc_effects_pass_through_real_approval_and_compile(tmp_path: Path):
+    timeline = _timeline_module()
+    from pve.proposal import approve_proposal
+
+    project = tmp_path / "timed-effects"
+    draft = _write_approved_project(project)
+    (project / "timeline" / "proposal-approved.json").unlink()
+    draft["status"] = "draft"
+    draft.pop("approved_at")
+    draft.pop("approval_sha256")
+    transforms = [
+        {"name": "fade-in", "duration": 0.25},
+        {"name": "fade-to-black", "duration": 0.5},
+        {
+            "name": "freeze-frame",
+            "time_range": {"start": 1.0, "duration": 0.4},
+        },
+    ]
+    draft["segments"][0]["video_transforms"] = transforms
+    draft_path = tmp_path / "timed-effects.json"
+    draft_path.write_text(json.dumps(draft), encoding="utf-8")
+
+    approve_proposal(project, draft_path)
+    _otio_path, render_path = timeline.compile_timeline(project)
+    render = json.loads(render_path.read_text(encoding="utf-8"))
+
+    assert render["segments"][0]["video_transforms"] == transforms
+    Draft202012Validator(_render_schema()).validate(render)
+
+
 def test_compile_binds_stage_to_proposal_and_inspected_media_hashes(tmp_path: Path):
     timeline = _timeline_module()
     project = tmp_path / "project"

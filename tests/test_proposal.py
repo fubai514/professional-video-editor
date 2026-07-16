@@ -309,6 +309,52 @@ def test_schema_accepts_closed_structured_segment_effects():
     ) == []
 
 
+def test_schema_accepts_closed_timed_qc_effect_declarations():
+    proposal = _proposal_module()
+    value = _valid_proposal()
+    value["segments"][0]["video_transforms"] = [
+        {"name": "fade-in", "duration": 0.25},
+        {"name": "fade-out", "duration": 0.5},
+        {"name": "fade-to-black", "duration": 0.75},
+        {
+            "name": "freeze-frame",
+            "time_range": {"start": 1.0, "duration": 0.4},
+        },
+    ]
+
+    assert proposal.validate_proposal(
+        value, _manifest(), {"source-001": 10.0, "source-002": 8.0}
+    ) == []
+
+
+@pytest.mark.parametrize(
+    "transform",
+    [
+        {"name": "fade-in", "duration": 0.0},
+        {"name": "fade-out", "duration": math.inf},
+        {"name": "fade-to-black", "duration": math.nan},
+        {"name": "freeze-frame", "time_range": {"start": -0.1, "duration": 0.5}},
+        {"name": "freeze-frame", "time_range": {"start": 0.0, "duration": math.inf}},
+        {"name": "freeze-frame", "time_range": {"start": 3.9, "duration": 0.2}},
+        {"name": "fade-in", "duration": 0.25, "unexpected": True},
+    ],
+)
+def test_qc_effect_declarations_reject_invalid_or_open_values(transform):
+    proposal = _proposal_module()
+    value = _valid_proposal()
+    value["segments"][0]["video_transforms"] = [transform]
+
+    errors = proposal.validate_proposal(
+        value, _manifest(), {"source-001": 10.0, "source-002": 8.0}
+    )
+
+    assert errors
+    assert any(
+        "video_transforms[0]" in error or "unexpected" in error
+        for error in errors
+    )
+
+
 def test_validate_proposal_accepts_manifest_bound_music_contract():
     proposal = _proposal_module()
     value = _valid_proposal()
