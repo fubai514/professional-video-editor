@@ -1,0 +1,4 @@
+interface:
+  display_name: "Professional Video Editor"
+  short_description: "Guarded PVE workflow for professional video edits"
+  default_prompt: "Use $professional-video-editor to turn my footage into an approval-gated professional edit."
