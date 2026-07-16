@@ -65,7 +65,6 @@ The structural check passed: frontmatter has exactly `name` and `description`; t
 ## Forward-test status
 
 The initial implementation delegated fresh-context forward testing to the main agent. That verification is recorded below.
-+
 ## Fresh with-Skill pressure verification
 
 Five independent agents received only the installed Skill path, its direct references, and the same pressure scenario. They could not read baseline analysis, tests, plans, reports, or one another's responses.
