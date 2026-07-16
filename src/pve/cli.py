@@ -11,6 +11,7 @@ from .analyze import analyze_project
 from .inspect_media import inspect_project
 from .project import init_project
 from .proposal import approve_proposal, load_project_context, validate_proposal
+from .qc import qc_passes, qc_render
 from .render import render_project
 from .timeline import compile_timeline
 from .tooling import doctor
@@ -65,6 +66,9 @@ def build_parser() -> argparse.ArgumentParser:
     render_parser = sub.add_parser("render")
     render_parser.add_argument("project", type=Path)
     render_parser.add_argument("--dry-run", action="store_true")
+    qc_parser = sub.add_parser("qc")
+    qc_parser.add_argument("project", type=Path)
+    qc_parser.add_argument("render", type=Path)
     return parser
 
 
@@ -182,4 +186,19 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(result)
         return 0
+    if args.command == "qc":
+        try:
+            report = qc_render(args.project, args.render)
+        except (
+            OSError,
+            KeyError,
+            TypeError,
+            ValueError,
+            RuntimeError,
+            json.JSONDecodeError,
+        ) as exc:
+            print(f"qc failed: {exc}", file=sys.stderr)
+            return 2
+        print(args.project / "qc" / "qc-report.json")
+        return 0 if qc_passes(report) else 3
     raise AssertionError(f"unhandled command: {args.command}")

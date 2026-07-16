@@ -1,0 +1,129 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pve.local/schemas/qc.schema.json",
+  "title": "Professional Video Editor Quality Control Report",
+  "type": "object",
+  "required": ["schema_version", "status", "profile", "render", "measurements", "checks", "findings"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "status": {"enum": ["passed", "failed"]},
+    "profile": {
+      "type": "object",
+      "required": ["name", "sha256", "thresholds"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1},
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "thresholds": {
+          "type": "object",
+          "required": ["duration_floor_seconds", "av_start_drift_seconds", "integrated_lufs_min", "integrated_lufs_max", "true_peak_dbtp_max", "unexpected_black_seconds_max", "unexpected_freeze_seconds_max", "subtitle_safe_margin_percent"],
+          "additionalProperties": {"type": "number"}
+        }
+      },
+      "additionalProperties": false
+    },
+    "render": {
+      "type": "object",
+      "required": ["path", "sha256"],
+      "properties": {
+        "path": {"type": "string", "minLength": 1},
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      },
+      "additionalProperties": false
+    },
+    "measurements": {
+      "type": "object",
+      "required": ["duration_seconds", "expected_duration_seconds", "frame_rate", "video_start_seconds", "audio_start_seconds", "black_intervals", "freeze_intervals", "allowed_black_ranges", "allowed_freeze_ranges", "subtitles"],
+      "properties": {
+        "duration_seconds": {"type": "number", "exclusiveMinimum": 0},
+        "expected_duration_seconds": {"type": "number", "exclusiveMinimum": 0},
+        "frame_rate": {"type": "number", "exclusiveMinimum": 0},
+        "video_start_seconds": {"type": "number"},
+        "audio_start_seconds": {"type": "number"},
+        "black_intervals": {"$ref": "#/$defs/ranges"},
+        "freeze_intervals": {"$ref": "#/$defs/ranges"},
+        "allowed_black_ranges": {"$ref": "#/$defs/rangesWithoutDuration"},
+        "allowed_freeze_ranges": {"$ref": "#/$defs/rangesWithoutDuration"},
+        "subtitles": {"$ref": "#/$defs/subtitles"}
+      },
+      "additionalProperties": false
+    },
+    "checks": {
+      "type": "object",
+      "required": ["decodable", "duration_drift_seconds", "duration_tolerance_seconds", "av_start_drift_seconds", "integrated_lufs", "true_peak_dbtp", "unexpected_black_seconds", "unexpected_black_intervals", "unexpected_freeze_seconds", "unexpected_freeze_intervals", "subtitle_errors"],
+      "properties": {
+        "decodable": {"type": "boolean"},
+        "duration_drift_seconds": {"type": "number"},
+        "duration_tolerance_seconds": {"type": "number", "exclusiveMinimum": 0},
+        "av_start_drift_seconds": {"type": "number", "minimum": 0},
+        "integrated_lufs": {"type": "number"},
+        "true_peak_dbtp": {"type": "number"},
+        "unexpected_black_seconds": {"type": "number", "minimum": 0},
+        "unexpected_black_intervals": {"$ref": "#/$defs/ranges"},
+        "unexpected_freeze_seconds": {"type": "number", "minimum": 0},
+        "unexpected_freeze_intervals": {"$ref": "#/$defs/ranges"},
+        "subtitle_errors": {"type": "array", "items": {"$ref": "#/$defs/subtitleError"}}
+      },
+      "additionalProperties": false
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["code", "message", "ranges"],
+        "properties": {
+          "code": {"type": "string", "minLength": 1},
+          "message": {"type": "string", "minLength": 1},
+          "ranges": {"$ref": "#/$defs/rangesWithoutDuration"}
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "$defs": {
+    "range": {
+      "type": "object",
+      "required": ["start", "end", "duration"],
+      "properties": {
+        "start": {"type": "number"},
+        "end": {"type": "number"},
+        "duration": {"type": "number", "minimum": 0}
+      },
+      "additionalProperties": false
+    },
+    "rangeWithoutDuration": {
+      "type": "object",
+      "required": ["start", "end"],
+      "properties": {
+        "start": {"type": "number"},
+        "end": {"type": "number"},
+        "duration": {"type": "number", "minimum": 0}
+      },
+      "additionalProperties": false
+    },
+    "ranges": {"type": "array", "items": {"$ref": "#/$defs/range"}},
+    "rangesWithoutDuration": {"type": "array", "items": {"$ref": "#/$defs/rangeWithoutDuration"}},
+    "subtitleError": {
+      "type": "object",
+      "required": ["code", "message", "cue_id", "track", "range"],
+      "properties": {
+        "code": {"type": "string", "minLength": 1},
+        "message": {"type": "string", "minLength": 1},
+        "cue_id": {"type": "string", "minLength": 1},
+        "track": {"type": "string", "minLength": 1},
+        "range": {"$ref": "#/$defs/rangeWithoutDuration"}
+      },
+      "additionalProperties": false
+    },
+    "subtitles": {
+      "type": "object",
+      "required": ["sources", "cue_count", "errors"],
+      "properties": {
+        "sources": {"type": "array", "items": {"type": "string"}},
+        "cue_count": {"type": "integer", "minimum": 0},
+        "errors": {"type": "array", "items": {"$ref": "#/$defs/subtitleError"}}
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}
