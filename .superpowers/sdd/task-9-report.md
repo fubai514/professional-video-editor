@@ -186,3 +186,43 @@ mutation was introduced.
 Second follow-up concerns: none in implementation or tests. All media/tool
 operations remained mocked; no network, real FFmpeg/model execution, or source
 mutation occurred.
+
+## Final reviewer-fix follow-up: source binding and bbox frame semantics
+
+### RED/GREEN evidence
+
+- Source provenance RED reached the fail-fast runner after a render segment's
+  `source_url` was changed away from its manifest source. GREEN after QC began
+  resolving each approved segment's manifest source and requiring the paired
+  render segment to use that same source path before any QC tool or cache path.
+- Bbox RED rejected legitimate lead-in, inter-cue, and trailing frames that had
+  `pts_time` but no bbox coordinates, and treated a cue with no rendered pixels
+  as an execution crash. GREEN after frame parsing distinguished empty frames,
+  complete boxes, and partial boxes, while uncovered valid cues became
+  `not-rendered` subtitle failures in a completed failed QC report.
+
+### Implemented closure
+
+- Every approved/render segment pair is now bound to the manifest by
+  `source_id` and a normalized resolved source path. Missing, unknown, or
+  mismatched source URLs raise `QCExecutionError` before any runner invocation.
+  Unicode and spaces in resolved manifest paths are preserved and covered by a
+  regression.
+- A bbox frame with `pts_time` and no `x1`/`x2`/`y1`/`y2` fields is a legitimate
+  empty frame. Exactly four complete coordinates form a box; any partial,
+  duplicated, or malformed coordinate set is an execution error. Empty frames
+  outside cues are harmless, while every positive-duration cue must receive at
+  least one complete active box or produce a `subtitle-not-rendered` finding
+  and failed QC status (CLI exit 3).
+
+### Fresh verification
+
+- `python -m pytest tests/test_qc.py -v` — exit 0; 53 passed in 7.15s.
+- `python -m pytest -q` — exit 0; 215 passed in 15.80s.
+- `python -m compileall -q src tests` — exit 0; no output.
+- `git diff --check` — exit 0; no whitespace errors, only Git's existing
+  Windows LF-to-CRLF notices.
+
+Final reviewer-fix concerns: none. All tests used mocked tool boundaries; no
+network, real FFmpeg/model execution, source mutation, or derived agents were
+used.

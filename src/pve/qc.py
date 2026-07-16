@@ -44,11 +44,9 @@ _PERCENT_SETTING = re.compile(
     r"(?:^|\s)(position|line|size):(-?\d+(?:\.\d+)?)%"
 )
 _ALIGN_SETTING = re.compile(r"(?:^|\s)align:(start|center|end)(?:\s|$)")
-_BBOX = re.compile(
-    r"\bpts_time:(?P<pts>[-+]?\d+(?:\.\d+)?)\b.*?"
-    r"\bx1:(?P<x1>-?\d+)\s+x2:(?P<x2>-?\d+)\s+"
-    r"y1:(?P<y1>-?\d+)\s+y2:(?P<y2>-?\d+)\b"
-)
+_BBOX_PTS = re.compile(r"\bpts_time:(?P<pts>[-+]?\d+(?:\.\d+)?)\b")
+_BBOX_FIELD_MARKER = re.compile(r"\b(?P<name>x1|x2|y1|y2):")
+_BBOX_COORDINATE = re.compile(r"\b(?P<name>x1|x2|y1|y2):(?P<value>-?\d+)\b")
 _FLOAT_EPSILON = 1e-9
 
 
@@ -342,7 +340,9 @@ def _declared_effect_ranges(
     if not isinstance(approved_segments, list) or not isinstance(
         render_segments, list
     ) or len(approved_segments) != len(render_segments):
-        raise QCExecutionError("render spec segment mapping does not match approved proposal")
+        raise QCExecutionError(
+            "render spec segment mapping does not match approved proposal"
+        )
     expected_output_start = 0.0
     for index, (approved_segment, render_segment) in enumerate(
         zip(approved_segments, render_segments, strict=True)
@@ -474,6 +474,42 @@ def _expected_audio_mix(
         "dialogue_gain_db": float(audio.get("dialogue_gain_db", 0.0)),
         "music": normalized_music,
     }
+
+
+def _validate_segment_sources(
+    approved: dict[str, object],
+    spec: dict[str, object],
+    manifest: ProjectManifest,
+) -> None:
+    approved_segments = approved.get("segments")
+    render_segments = spec.get("segments")
+    if not isinstance(approved_segments, list) or not isinstance(
+        render_segments, list
+    ) or len(approved_segments) != len(render_segments):
+        raise QCExecutionError("render spec segment mapping does not match approved proposal")
+    manifest_sources = {
+        source.source_id: Path(source.path).resolve() for source in manifest.sources
+    }
+    for index, (approved_segment, render_segment) in enumerate(
+        zip(approved_segments, render_segments, strict=True)
+    ):
+        if not isinstance(approved_segment, dict) or not isinstance(
+            render_segment, dict
+        ):
+            raise QCExecutionError("render spec segment mapping is not an object")
+        source_id = approved_segment.get("source_id")
+        expected = manifest_sources.get(str(source_id))
+        source_url = render_segment.get("source_url")
+        if (
+            expected is None
+            or render_segment.get("source_id") != source_id
+            or not isinstance(source_url, str)
+            or os.path.normcase(str(Path(source_url).resolve()))
+            != os.path.normcase(str(expected))
+        ):
+            raise QCExecutionError(
+                f"render spec segment {index} is not bound to its manifest source"
+            )
 
 
 def _caption_hashes(spec: dict[str, object]) -> dict[str, str]:
@@ -722,14 +758,40 @@ def _bbox_errors(
             for line in result.stderr.splitlines()
             if "Parsed_bbox_" in line and "pts_time:" in line
         ]
-        matches = [match for line in marker_lines if (match := _BBOX.search(line))]
-        if len(matches) != len(marker_lines) or not matches:
+        if not marker_lines:
             raise QCExecutionError(
                 f"subtitle bbox output for {source} is incomplete or unparseable"
             )
+        frames: list[tuple[float, dict[str, float] | None]] = []
+        for line in marker_lines:
+            pts_match = _BBOX_PTS.search(line)
+            field_markers = _BBOX_FIELD_MARKER.findall(line)
+            if pts_match is None:
+                raise QCExecutionError(
+                    f"subtitle bbox output for {source} is incomplete or unparseable"
+                )
+            pts = float(pts_match.group("pts"))
+            if not field_markers:
+                frames.append((pts, None))
+                continue
+            coordinates = _BBOX_COORDINATE.findall(line)
+            coordinate_names = [name for name, _value in coordinates]
+            if (
+                len(field_markers) != 4
+                or len(coordinates) != 4
+                or set(field_markers) != {"x1", "x2", "y1", "y2"}
+                or len(set(coordinate_names)) != 4
+            ):
+                raise QCExecutionError(
+                    f"subtitle bbox output for {source} contains a partial bbox frame"
+                )
+            frames.append(
+                (pts, {name: float(value) for name, value in coordinates})
+            )
         covered: set[tuple[str, float, float]] = set()
-        for match in matches:
-            pts = float(match.group("pts"))
+        for pts, box in frames:
+            if box is None:
+                continue
             active = [
                 cue
                 for cue in source_cues
@@ -741,7 +803,7 @@ def _bbox_errors(
                     f"subtitle bbox pts {pts} has no active cue in {source}"
                 )
             x1, x2, y1, y2 = (
-                float(match.group(name)) for name in ("x1", "x2", "y1", "y2")
+                box[name] for name in ("x1", "x2", "y1", "y2")
             )
             for cue in active:
                 covered.add(
@@ -762,9 +824,20 @@ def _bbox_errors(
                         errors.append(error)
         for cue in source_cues:
             identity = (str(cue["id"]), float(cue["start"]), float(cue["end"]))
-            if identity not in covered:
-                raise QCExecutionError(
-                    f"subtitle bbox output did not cover cue {cue['id']} in {source}"
+            local_start = float(cue["local_start"])
+            local_end = float(cue["local_end"])
+            if (
+                math.isfinite(local_start)
+                and math.isfinite(local_end)
+                and local_end > local_start
+                and identity not in covered
+            ):
+                errors.append(
+                    _subtitle_error(
+                        "not-rendered",
+                        "caption cue produced no rendered pixels",
+                        cue,
+                    )
                 )
     return errors
 
@@ -1048,6 +1121,7 @@ def qc_render(
     ) as exc:
         raise QCExecutionError(f"QC project inputs could not be parsed: {exc}") from exc
 
+    _validate_segment_sources(approved, spec, manifest)
     allowed = _declared_effect_ranges(approved, spec)
     if spec.get("audio_mix") != _expected_audio_mix(approved, manifest):
         raise QCExecutionError("render spec audio mapping does not match approved proposal")

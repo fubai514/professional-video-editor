@@ -662,6 +662,47 @@ def test_output_range_tampering_is_rejected_before_any_qc_tool(tmp_path: Path):
         )
 
 
+def test_segment_source_url_must_match_manifest_before_any_qc_tool(tmp_path: Path):
+    qc = _qc_module()
+    project, render = _write_qc_project(tmp_path)
+    spec_path = project / "timeline" / "render-spec.json"
+    spec = json.loads(spec_path.read_text("utf-8"))
+    spec["segments"][0]["source_url"] = str(project / "wrong source.mp4")
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    _sync_render_stage(project, render)
+
+    with pytest.raises(qc.QCExecutionError, match="manifest source"):
+        qc.qc_render(
+            project,
+            render,
+            runner=lambda _args: pytest.fail("unbound source ran QC tools"),
+        )
+
+
+def test_segment_source_url_accepts_resolved_manifest_unicode_space_path(
+    tmp_path: Path,
+):
+    qc = _qc_module()
+    project, render = _write_qc_project(tmp_path)
+    source = project / "素材 片段 source.mp4"
+    source.write_bytes(b"immutable unicode source")
+    manifest_path = project / "manifest.json"
+    manifest = json.loads(manifest_path.read_text("utf-8"))
+    manifest["sources"][0]["path"] = str(source)
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    spec_path = project / "timeline" / "render-spec.json"
+    spec = json.loads(spec_path.read_text("utf-8"))
+    spec["segments"][0]["source_url"] = str(source.resolve())
+    spec_path.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
+    _sync_render_stage(project, render)
+    calls: list[list[str]] = []
+
+    report = qc.qc_render(project, render, runner=_successful_runner(calls))
+
+    assert report["status"] == "passed"
+    assert len(calls) == 5
+
+
 @pytest.mark.parametrize("tampering", ["spec-hash", "output-path"])
 def test_render_stage_provenance_mismatch_is_rejected_before_tools(
     tmp_path: Path, tampering: str
@@ -842,6 +883,61 @@ def test_incomplete_libass_bbox_log_is_an_execution_error(tmp_path: Path):
             render,
             runner=_caption_runner([], "[Parsed_bbox_1] n:0 pts_time:0.5 x1:10"),
         )
+
+
+def test_bbox_allows_empty_lead_gap_and_trailing_frames(tmp_path: Path):
+    qc = _qc_module()
+    project, render = _write_qc_project(tmp_path)
+    caption = tmp_path / "caption.srt"
+    caption.write_text(
+        "1\n00:00:01,000 --> 00:00:02,000\nFirst\n\n"
+        "2\n00:00:03,000 --> 00:00:04,000\nSecond\n",
+        encoding="utf-8",
+    )
+    _set_approved_caption(project, caption)
+    bbox_log = "\n".join(
+        [
+            "[Parsed_bbox_1] n:0 pts_time:0.5",
+            "[Parsed_bbox_1] n:1 pts_time:1.5 x1:96 x2:500 y1:900 y2:1026",
+            "[Parsed_bbox_1] n:2 pts_time:2.5",
+            "[Parsed_bbox_1] n:3 pts_time:3.5 x1:96 x2:500 y1:900 y2:1026",
+            "[Parsed_bbox_1] n:4 pts_time:4.0",
+        ]
+    )
+
+    report = qc.qc_render(project, render, runner=_caption_runner([], bbox_log))
+
+    assert report["status"] == "passed"
+    assert report["checks"]["subtitle_errors"] == []
+
+
+def test_bbox_empty_active_frames_report_caption_not_rendered(tmp_path: Path):
+    qc = _qc_module()
+    project, render = _write_qc_project(tmp_path)
+    caption = tmp_path / "caption.srt"
+    caption.write_text(
+        "1\n00:00:00,000 --> 00:00:01,000\nMissing caption pixels\n",
+        encoding="utf-8",
+    )
+    _set_approved_caption(project, caption)
+
+    report = qc.qc_render(
+        project,
+        render,
+        runner=_caption_runner([], "[Parsed_bbox_1] n:0 pts_time:0.5"),
+    )
+
+    assert report["status"] == "failed"
+    assert report["checks"]["subtitle_errors"] == [
+        {
+            "code": "not-rendered",
+            "message": "caption cue produced no rendered pixels",
+            "cue_id": "1",
+            "track": "captions",
+            "range": {"start": 0.0, "end": 1.0},
+        }
+    ]
+    assert report["findings"][-1]["code"] == "subtitle-not-rendered"
 
 
 def test_caption_content_hash_change_invalidates_qc_cache(tmp_path: Path):
