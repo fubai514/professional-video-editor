@@ -367,6 +367,8 @@ def build_render_args(spec: dict[str, object]) -> list[str]:
             "aac",
             "-b:a",
             "192k",
+            "-ar",
+            "48000",
             "-movflags",
             "+faststart",
             str(target["output_path"]),

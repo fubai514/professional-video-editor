@@ -363,6 +363,8 @@ def test_web_render_runs_distinct_loudnorm_passes_and_writes_bound_logs_and_stag
     assert output.read_bytes() == b"rendered"
     assert len(calls) == 2
     assert calls[0] != calls[1]
+    assert "-ar" in calls[1]
+    assert calls[1][calls[1].index("-ar") + 1] == "48000"
     analysis_graph = _filter_graph(calls[0])
     final_graph = _filter_graph(calls[1])
     assert "[vout]" not in analysis_graph
