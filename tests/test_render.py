@@ -453,7 +453,7 @@ def test_zero_byte_cached_render_is_not_reused(
     assert len(calls) == 4
 
 
-def test_auto_encoder_uses_nvenc_only_when_ffmpeg_lists_it(
+def test_auto_encoder_uses_nvenc_only_when_ffmpeg_lists_and_opens_it(
     monkeypatch: pytest.MonkeyPatch,
 ):
     render = _render_module()
@@ -461,6 +461,8 @@ def test_auto_encoder_uses_nvenc_only_when_ffmpeg_lists_it(
 
     def runner(args: list[str]) -> ToolResult:
         observed.append(args)
+        if args[-2:] == ["null", "-"]:
+            return ToolResult(tuple(args), 0, "", "")
         return ToolResult(
             tuple(args),
             0,
@@ -471,7 +473,28 @@ def test_auto_encoder_uses_nvenc_only_when_ffmpeg_lists_it(
     monkeypatch.setattr(render, "run_tool", runner)
 
     assert render._detect_encoder() == "h264_nvenc"
-    assert observed == [["ffmpeg", "-hide_banner", "-encoders"]]
+    assert observed[0] == ["ffmpeg", "-hide_banner", "-encoders"]
+    assert observed[1][-4:] == ["h264_nvenc", "-f", "null", "-"]
+
+
+def test_auto_encoder_falls_back_when_listed_nvenc_cannot_open(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    render = _render_module()
+
+    def runner(args: list[str]) -> ToolResult:
+        if args == ["ffmpeg", "-hide_banner", "-encoders"]:
+            return ToolResult(
+                tuple(args),
+                0,
+                " V..... h264_nvenc NVIDIA NVENC H.264 encoder\n",
+                "",
+            )
+        return ToolResult(tuple(args), 1, "", "NVENC API is incompatible")
+
+    monkeypatch.setattr(render, "run_tool", runner)
+
+    assert render._detect_encoder() == "libx264"
 
 
 def test_approved_music_is_manifest_mapped_compiled_and_mixed_before_loudnorm(

@@ -452,7 +452,28 @@ def _loudnorm_measurements(stderr: str) -> dict[str, str]:
 def _detect_encoder() -> str:
     result = run_tool(["ffmpeg", "-hide_banner", "-encoders"])
     if result.returncode == 0 and re.search(r"\bh264_nvenc\b", result.stdout):
-        return "h264_nvenc"
+        smoke = run_tool(
+            [
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=64x64:d=0.04",
+                "-frames:v",
+                "1",
+                "-an",
+                "-c:v",
+                "h264_nvenc",
+                "-f",
+                "null",
+                "-",
+            ]
+        )
+        if smoke.returncode == 0:
+            return "h264_nvenc"
     return "libx264"
 
 
