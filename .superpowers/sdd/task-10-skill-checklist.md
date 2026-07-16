@@ -21,14 +21,14 @@
 - [x] Write and observe failing static contract tests before the skill exists.
 - [x] Run skill-creator quick_validate.py.
 - [x] Run focused and full pytest suites.
-- [ ] Run five fresh with-skill samples using the same pressure scenario.
-- [ ] Confirm all five follow the approval, cloud, source, and QC gates.
+- [x] Run five fresh with-skill samples using the same pressure scenario.
+- [x] Confirm all five follow the approval, cloud, source, and QC gates.
 
 ## REFACTOR
-- [ ] Capture any new rationalizations verbatim.
+- [x] Capture any new rationalizations verbatim (none appeared).
 - [x] Add only targeted counters for observed loopholes.
 - [x] Add a concise rationalization/red-flags section if discipline violations remain.
-- [ ] Re-run failed scenarios until all stay green.
+- [x] Re-run failed scenarios until all stay green (no GREEN scenario failed).
 - [x] Verify quick reference and common mistakes are present.
 - [x] Verify no narrative or unnecessary auxiliary skill files.
 - [x] Record final validation evidence and commit.
