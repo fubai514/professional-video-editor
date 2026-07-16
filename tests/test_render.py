@@ -90,6 +90,29 @@ def test_render_args_trim_normalize_and_concat_each_range(two_clip_render_spec):
     assert args[args.index("-movflags") + 1] == "+faststart"
 
 
+def test_render_args_execute_approved_fades_and_freeze_frames(two_clip_render_spec):
+    render = _render_module()
+    two_clip_render_spec["target"]["frame_rate"] = 25.0
+    two_clip_render_spec["segments"][0]["video_transforms"] = [
+        {"name": "fade-in", "duration": 0.25},
+        {"name": "freeze-frame", "time_range": {"start": 1.0, "duration": 0.5}},
+        {"name": "fade-to-black", "duration": 0.5},
+    ]
+
+    graph = _filter_graph(render.build_render_args(two_clip_render_spec))
+
+    assert "split=2[v0freeze0main][v0freeze0ref]" in graph
+    assert (
+        "[v0freeze0main][v0freeze0ref]"
+        "freezeframes=first=25:last=37:replace=25[v0freeze0]"
+    ) in graph
+    assert "fade=t=in:st=0:d=0.25" in graph
+    assert "fade=t=out:st=2.5:d=0.5" in graph
+    assert graph.index("fps=25") < graph.index("freezeframes=first=25")
+    assert graph.index("freezeframes=first=25") < graph.index("fade=t=out")
+    assert graph.index("settb=AVTB") < graph.index("freezeframes=first=25")
+
+
 def test_render_args_build_approved_crossfades(two_clip_render_spec):
     render = _render_module()
     two_clip_render_spec["segments"][0]["transition"] = {

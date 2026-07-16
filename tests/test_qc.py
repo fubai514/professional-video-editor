@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from importlib import resources
+import hashlib
 import json
 from pathlib import Path
 
@@ -164,7 +165,28 @@ def _write_qc_project(tmp_path: Path) -> tuple[Path, Path]:
     (project / "timeline" / "render-spec.json").write_text(
         json.dumps(spec), encoding="utf-8"
     )
+    _sync_render_stage(project, render)
     return project, render
+
+
+def _sync_render_stage(project: Path, render: Path) -> None:
+    spec_path = project / "timeline" / "render-spec.json"
+    approved = json.loads(
+        (project / "timeline" / "proposal-approved.json").read_text("utf-8")
+    )
+    stage = {
+        "schema_version": "1.0",
+        "stage": "render",
+        "inputs": {
+            "render_spec": hashlib.sha256(spec_path.read_bytes()).hexdigest(),
+            "proposal:approved": approved["approval_sha256"],
+            "tool:ffmpeg": "ffmpeg version 8.1.2 full build",
+        },
+        "outputs": {"render": str(render.resolve())},
+    }
+    (project / "stages" / "render.json").write_text(
+        json.dumps(stage), encoding="utf-8"
+    )
 
 
 def _set_approved_transforms(
@@ -180,7 +202,23 @@ def _set_approved_transforms(
     spec["proposal_sha256"] = approved["approval_sha256"]
     spec["segments"][0]["video_transforms"] = transforms
     spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    render = Path(spec["target"]["output_path"])
+    _sync_render_stage(project, render)
     return approved, spec
+
+
+def _set_approved_caption(project: Path, caption: Path) -> None:
+    approved_path = project / "timeline" / "proposal-approved.json"
+    spec_path = project / "timeline" / "render-spec.json"
+    approved = json.loads(approved_path.read_text("utf-8"))
+    approved["segments"][0]["caption_source"] = str(caption)
+    approved["approval_sha256"] = proposal_sha256(approved)
+    approved_path.write_text(json.dumps(approved), encoding="utf-8")
+    spec = json.loads(spec_path.read_text("utf-8"))
+    spec["proposal_sha256"] = approved["approval_sha256"]
+    spec["segments"][0]["caption_source"] = str(caption)
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    _sync_render_stage(project, Path(spec["target"]["output_path"]))
 
 
 def _probe_json(*, duration: float = 2.0) -> str:
@@ -607,6 +645,45 @@ def test_spec_only_effect_tampering_is_rejected_before_tools_run(tmp_path: Path)
         )
 
 
+def test_output_range_tampering_is_rejected_before_any_qc_tool(tmp_path: Path):
+    qc = _qc_module()
+    project, render = _write_qc_project(tmp_path)
+    spec_path = project / "timeline" / "render-spec.json"
+    spec = json.loads(spec_path.read_text("utf-8"))
+    spec["segments"][0]["output_range"]["start"] = 0.25
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    _sync_render_stage(project, render)
+
+    with pytest.raises(qc.QCExecutionError, match="approved proposal"):
+        qc.qc_render(
+            project,
+            render,
+            runner=lambda _args: pytest.fail("tampered output mapping ran tools"),
+        )
+
+
+@pytest.mark.parametrize("tampering", ["spec-hash", "output-path"])
+def test_render_stage_provenance_mismatch_is_rejected_before_tools(
+    tmp_path: Path, tampering: str
+):
+    qc = _qc_module()
+    project, render = _write_qc_project(tmp_path)
+    stage_path = project / "stages" / "render.json"
+    stage = json.loads(stage_path.read_text("utf-8"))
+    if tampering == "spec-hash":
+        stage["inputs"]["render_spec"] = "0" * 64
+    else:
+        stage["outputs"]["render"] = str(project / "renders" / "other.mp4")
+    stage_path.write_text(json.dumps(stage), encoding="utf-8")
+
+    with pytest.raises(qc.QCExecutionError, match="render stage"):
+        qc.qc_render(
+            project,
+            render,
+            runner=lambda _args: pytest.fail("bad render provenance ran tools"),
+        )
+
+
 def test_freeze_time_range_is_segment_local_and_offsets_second_segment():
     qc = _qc_module()
     transform = {
@@ -677,13 +754,11 @@ def test_caption_validation_reports_cue_identity_and_affected_time_ranges():
         "non-positive-duration",
         "overlap",
         "too-many-lines",
-        "unsafe-margin",
-        "unsafe-box",
     }
     assert all("cue_id" in error and "range" in error for error in errors)
 
 
-def test_caption_anchor_inside_margin_fails_when_its_box_crosses_safe_edge():
+def test_caption_anchor_is_not_used_as_a_safe_box_heuristic():
     qc = _qc_module()
     cue = {
         "id": "box-1",
@@ -697,11 +772,99 @@ def test_caption_anchor_inside_margin_fails_when_its_box_crosses_safe_edge():
         "line_percent": 90.0,
     }
 
-    errors = qc.validate_subtitle_cues([cue], safe_margin_percent=5.0)
+    assert qc.validate_subtitle_cues([cue], safe_margin_percent=5.0) == []
 
-    box = next(error for error in errors if error["code"] == "unsafe-box")
-    assert box["cue_id"] == "box-1"
-    assert box["range"] == {"start": 1.0, "end": 2.0}
+
+def _caption_runner(calls: list[list[str]], bbox_log: str):
+    successful = _successful_runner(calls)
+
+    def runner(args: list[str]) -> ToolResult:
+        if "bbox=min_val=16" in " ".join(args):
+            calls.append(args)
+            return ToolResult(tuple(args), 0, "", bbox_log)
+        return successful(args)
+
+    return runner
+
+
+@pytest.mark.parametrize(
+    ("bbox", "expected_status"),
+    [
+        ((96, 1824, 54, 1026), "passed"),
+        ((95, 1824, 54, 1026), "failed"),
+    ],
+)
+def test_libass_bbox_uses_pixel_safe_area_and_unicode_filter_escaping(
+    tmp_path: Path, bbox: tuple[int, int, int, int], expected_status: str
+):
+    qc = _qc_module()
+    project, render = _write_qc_project(tmp_path)
+    caption = tmp_path / "字幕 it's [final],v1.srt"
+    caption.write_text(
+        "1\n00:00:00,000 --> 00:00:01,000\nUnicode 字幕\n", encoding="utf-8"
+    )
+    _set_approved_caption(project, caption)
+    x1, x2, y1, y2 = bbox
+    bbox_log = (
+        f"[Parsed_bbox_1] n:0 pts:12 pts_time:0.5 "
+        f"x1:{x1} x2:{x2} y1:{y1} y2:{y2} "
+        f"w:{x2 - x1} h:{y2 - y1} crop=1"
+    )
+    calls: list[list[str]] = []
+
+    report = qc.qc_render(project, render, runner=_caption_runner(calls, bbox_log))
+
+    assert report["status"] == expected_status
+    bbox_call = next(call for call in calls if "bbox=min_val=16" in " ".join(call))
+    filter_graph = bbox_call[bbox_call.index("-vf") + 1]
+    assert "subtitles=filename=" in filter_graph
+    assert "\\:" in filter_graph and "\\'" in filter_graph and "\\[" in filter_graph
+    errors = report["checks"]["subtitle_errors"]
+    if expected_status == "failed":
+        assert errors[0]["code"] == "unsafe-box"
+        assert errors[0]["range"] == {"start": 0.0, "end": 1.0}
+    else:
+        assert errors == []
+
+
+def test_incomplete_libass_bbox_log_is_an_execution_error(tmp_path: Path):
+    qc = _qc_module()
+    project, render = _write_qc_project(tmp_path)
+    caption = tmp_path / "caption.srt"
+    caption.write_text(
+        "1\n00:00:00,000 --> 00:00:01,000\nCaption\n", encoding="utf-8"
+    )
+    _set_approved_caption(project, caption)
+
+    with pytest.raises(qc.QCExecutionError, match="bbox"):
+        qc.qc_render(
+            project,
+            render,
+            runner=_caption_runner([], "[Parsed_bbox_1] n:0 pts_time:0.5 x1:10"),
+        )
+
+
+def test_caption_content_hash_change_invalidates_qc_cache(tmp_path: Path):
+    qc = _qc_module()
+    project, render = _write_qc_project(tmp_path)
+    caption = tmp_path / "caption.srt"
+    caption.write_text(
+        "1\n00:00:00,000 --> 00:00:01,000\nFirst\n", encoding="utf-8"
+    )
+    _set_approved_caption(project, caption)
+    bbox_log = (
+        "[Parsed_bbox_1] n:0 pts:12 pts_time:0.5 "
+        "x1:96 x2:500 y1:900 y2:1026 w:404 h:126 crop=1"
+    )
+    qc.qc_render(project, render, runner=_caption_runner([], bbox_log))
+    caption.write_text(
+        "1\n00:00:00,000 --> 00:00:01,000\nChanged\n", encoding="utf-8"
+    )
+    calls: list[list[str]] = []
+
+    qc.qc_render(project, render, runner=_caption_runner(calls, bbox_log))
+
+    assert len(calls) == 6
 
 
 def test_no_caption_sources_produce_a_deterministic_empty_caption_result(tmp_path: Path):
@@ -722,22 +885,14 @@ def test_separate_subtitle_sources_are_checked_on_the_same_output_track(tmp_path
     second = tmp_path / "second.srt"
     first.write_text("1\n00:00:00,000 --> 00:00:01,000\nFirst\n", encoding="utf-8")
     second.write_text("1\n00:00:00,500 --> 00:00:01,500\nSecond\n", encoding="utf-8")
-    spec = {
-        "segments": [
-            {
-                "output_range": {"start": 0.0, "duration": 2.0},
-                "caption_source": str(first),
-            },
-            {
-                "output_range": {"start": 0.0, "duration": 2.0},
-                "caption_source": str(second),
-            },
-        ]
-    }
+    first_cues, first_errors = qc._parse_srt(first, "captions", 0.0)
+    second_cues, second_errors = qc._parse_srt(second, "captions", 0.0)
 
-    result = qc._inspect_subtitles(spec)
+    errors = first_errors + second_errors + qc.validate_subtitle_cues(
+        first_cues + second_cues
+    )
 
-    overlap = next(error for error in result["errors"] if error["code"] == "overlap")
+    overlap = next(error for error in errors if error["code"] == "overlap")
     assert overlap["track"] == "captions"
     assert overlap["range"] == {"start": 0.5, "end": 1.5}
 

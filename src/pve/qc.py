@@ -16,8 +16,9 @@ from typing import Callable
 from jsonschema import Draft202012Validator
 
 from .analyze import parse_blackdetect, parse_freezedetect, parse_loudnorm
+from .models import ProjectManifest
 from .proposal import ProposalNotApproved, require_approved
-from .render import file_sha256
+from .render import _filter_escape, file_sha256
 from .tooling import ToolResult, run_tool
 
 
@@ -43,6 +44,11 @@ _PERCENT_SETTING = re.compile(
     r"(?:^|\s)(position|line|size):(-?\d+(?:\.\d+)?)%"
 )
 _ALIGN_SETTING = re.compile(r"(?:^|\s)align:(start|center|end)(?:\s|$)")
+_BBOX = re.compile(
+    r"\bpts_time:(?P<pts>[-+]?\d+(?:\.\d+)?)\b.*?"
+    r"\bx1:(?P<x1>-?\d+)\s+x2:(?P<x2>-?\d+)\s+"
+    r"y1:(?P<y1>-?\d+)\s+y2:(?P<y2>-?\d+)\b"
+)
 _FLOAT_EPSILON = 1e-9
 
 
@@ -337,6 +343,7 @@ def _declared_effect_ranges(
         render_segments, list
     ) or len(approved_segments) != len(render_segments):
         raise QCExecutionError("render spec segment mapping does not match approved proposal")
+    expected_output_start = 0.0
     for index, (approved_segment, render_segment) in enumerate(
         zip(approved_segments, render_segments, strict=True)
     ):
@@ -347,10 +354,20 @@ def _declared_effect_ranges(
         approved_transforms = approved_segment.get("video_transforms", [])
         render_transforms = render_segment.get("video_transforms", [])
         source_range = render_segment.get("source_range")
+        output_range = render_segment.get("output_range")
         try:
+            segment_duration = float(approved_segment["source_out"]) - float(
+                approved_segment["source_in"]
+            )
+            expected_transition = (
+                approved_segment.get("transition")
+                if index + 1 < len(approved_segments)
+                else None
+            )
             mapping_matches = (
                 render_segment.get("source_id") == approved_segment.get("source_id")
                 and isinstance(source_range, dict)
+                and isinstance(output_range, dict)
                 and math.isclose(
                     float(source_range["start"]),
                     float(approved_segment["source_in"]),
@@ -359,12 +376,28 @@ def _declared_effect_ranges(
                 )
                 and math.isclose(
                     float(source_range["duration"]),
-                    float(approved_segment["source_out"])
-                    - float(approved_segment["source_in"]),
+                    segment_duration,
                     rel_tol=0.0,
                     abs_tol=_FLOAT_EPSILON,
                 )
+                and math.isclose(
+                    float(output_range["start"]),
+                    expected_output_start,
+                    rel_tol=0.0,
+                    abs_tol=_FLOAT_EPSILON,
+                )
+                and math.isclose(
+                    float(output_range["duration"]),
+                    segment_duration,
+                    rel_tol=0.0,
+                    abs_tol=_FLOAT_EPSILON,
+                )
+                and render_segment.get("transition") == expected_transition
                 and render_transforms == approved_transforms
+                and float(render_segment.get("audio_gain", 0.0))
+                == float(approved_segment.get("audio_gain", 0.0))
+                and render_segment.get("caption_source")
+                == approved_segment.get("caption_source")
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise QCExecutionError(
@@ -374,7 +407,9 @@ def _declared_effect_ranges(
             raise QCExecutionError(
                 f"render spec segment {index} does not match approved proposal"
             )
-        output_range = render_segment.get("output_range")
+        expected_output_start += segment_duration
+        if isinstance(expected_transition, dict):
+            expected_output_start -= float(expected_transition["duration"])
         output_start = (
             float(output_range.get("start", 0.0))
             if isinstance(output_range, dict)
@@ -415,6 +450,77 @@ def _declared_effect_ranges(
     for values in allowed.values():
         values.sort(key=lambda item: (item["start"], item["end"]))
     return allowed
+
+
+def _expected_audio_mix(
+    approved: dict[str, object], manifest: ProjectManifest
+) -> dict[str, object]:
+    audio = approved.get("audio")
+    if not isinstance(audio, dict):
+        audio = {}
+    music = audio.get("music")
+    normalized_music: dict[str, object] | None = None
+    if isinstance(music, dict):
+        urls = {source.source_id: source.path for source in manifest.sources}
+        source_id = str(music["source_id"])
+        normalized_music = {
+            "source_id": source_id,
+            "source_url": urls[source_id],
+            "source_in": float(music["source_in"]),
+            "gain_db": float(music["gain_db"]),
+            "loop": bool(music["loop"]),
+        }
+    return {
+        "dialogue_gain_db": float(audio.get("dialogue_gain_db", 0.0)),
+        "music": normalized_music,
+    }
+
+
+def _caption_hashes(spec: dict[str, object]) -> dict[str, str]:
+    segments = spec.get("segments")
+    if not isinstance(segments, list):
+        raise QCExecutionError("render spec segments are missing")
+    sources = sorted(
+        {
+            str(segment["caption_source"])
+            for segment in segments
+            if isinstance(segment, dict)
+            and isinstance(segment.get("caption_source"), str)
+            and segment.get("caption_source")
+        }
+    )
+    hashes: dict[str, str] = {}
+    for source in sources:
+        path = Path(source)
+        if path.is_symlink() or not path.is_file():
+            raise QCExecutionError(f"caption source is not a regular file: {path}")
+        hashes[source] = file_sha256(path)
+    return hashes
+
+
+def _validate_render_stage(
+    project_dir: Path,
+    render_path: Path,
+    spec_hash: str,
+    approved_hash: str,
+) -> dict[str, object]:
+    try:
+        stage = _read_json_strict(project_dir / "stages" / "render.json")
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        raise QCExecutionError(f"render stage is missing or invalid: {exc}") from exc
+    if not isinstance(stage, dict):
+        raise QCExecutionError("render stage root is not an object")
+    stage_inputs = stage.get("inputs")
+    if (
+        stage.get("schema_version") != "1.0"
+        or stage.get("stage") != "render"
+        or not isinstance(stage_inputs, dict)
+        or stage_inputs.get("render_spec") != spec_hash
+        or stage_inputs.get("proposal:approved") != approved_hash
+        or stage.get("outputs") != {"render": str(render_path)}
+    ):
+        raise QCExecutionError("render stage does not bind current approval/spec/output")
+    return stage
 
 
 def _unexpected_ranges(
@@ -492,6 +598,8 @@ def _parse_srt(path: Path, track: str, base: float) -> tuple[list[dict[str, obje
             "start": base + _srt_seconds(match.group("start")),
             "end": base + _srt_seconds(match.group("end")),
             "text": "\n".join(lines[time_index + 1 :]),
+            "local_start": _srt_seconds(match.group("start")),
+            "local_end": _srt_seconds(match.group("end")),
         }
         for setting, raw_value in _PERCENT_SETTING.findall(match.group("settings")):
             cue[f"{setting}_percent"] = float(raw_value)
@@ -523,6 +631,7 @@ def validate_subtitle_cues(
     *,
     safe_margin_percent: float = 5.0,
 ) -> list[dict[str, object]]:
+    del safe_margin_percent
     errors: list[dict[str, object]] = []
     prior_end: dict[str, float] = {}
     for cue in sorted(
@@ -557,56 +666,120 @@ def validate_subtitle_cues(
                     cue,
                 )
             )
-        for field in ("position_percent", "line_percent"):
-            if field not in cue:
-                continue
-            value = float(cue[field])
-            if not safe_margin_percent <= value <= 100.0 - safe_margin_percent:
-                errors.append(
-                    _subtitle_error(
-                        "unsafe-margin",
-                        f"caption {field} is outside the configured safe margin",
-                        cue,
-                    )
-                )
-        lines = str(cue.get("text", "")).splitlines() or [""]
-        estimated_width = min(
-            90.0,
-            max(8.0, max(len(line) for line in lines) * 2.5),
-        )
-        width = float(cue.get("size_percent", estimated_width))
-        height = max(8.0, len(lines) * 8.0)
-        position = float(cue.get("position_percent", 50.0))
-        line_position = float(cue.get("line_percent", 90.0))
-        align = str(cue.get("align", "center"))
-        if align == "start":
-            left, right = position, position + width
-        elif align == "end":
-            left, right = position - width, position
-        else:
-            left, right = position - width / 2, position + width / 2
-        top, bottom = line_position - height, line_position
-        safe_max = 100.0 - safe_margin_percent
-        if (
-            not _at_least(left, safe_margin_percent)
-            or not _at_most(right, safe_max)
-            or not _at_least(top, safe_margin_percent)
-            or not _at_most(bottom, safe_max)
-        ):
-            errors.append(
-                _subtitle_error(
-                    "unsafe-box",
-                    "caption cue box crosses the configured safe area",
-                    cue,
-                )
-            )
     return errors
 
 
-def _inspect_subtitles(spec: dict[str, object]) -> dict[str, object]:
+def _bbox_errors(
+    project_dir: Path,
+    render_path: Path,
+    spec: dict[str, object],
+    sources: list[str],
+    cues_by_source: dict[str, list[dict[str, object]]],
+    runner: Runner,
+) -> list[dict[str, object]]:
+    target = spec.get("target")
+    if not isinstance(target, dict):
+        raise QCExecutionError("render spec target is missing for subtitle bbox")
+    width = int(target["width"])
+    height = int(target["height"])
+    frame_rate = float(target["frame_rate"])
+    margin = QC_THRESHOLDS["subtitle_safe_margin_percent"] / 100.0
+    left_limit = width * margin
+    right_limit = width * (1.0 - margin)
+    top_limit = height * margin
+    bottom_limit = height * (1.0 - margin)
+    errors: list[dict[str, object]] = []
+    for source_index, source in enumerate(sources):
+        source_cues = cues_by_source[source]
+        if not source_cues:
+            continue
+        duration = max(float(cue["local_end"]) for cue in source_cues)
+        filter_graph = (
+            f"subtitles=filename={_filter_escape(source)},bbox=min_val=16"
+        )
+        result = _run_logged(
+            project_dir,
+            f"subtitle-bbox-{source_index}",
+            [
+                "ffmpeg",
+                "-hide_banner",
+                "-nostdin",
+                "-f",
+                "lavfi",
+                "-i",
+                f"color=c=black:s={width}x{height}:r={frame_rate}:d={duration}",
+                "-vf",
+                filter_graph,
+                "-an",
+                "-f",
+                "null",
+                "-",
+            ],
+            runner,
+        )
+        marker_lines = [
+            line
+            for line in result.stderr.splitlines()
+            if "Parsed_bbox_" in line and "pts_time:" in line
+        ]
+        matches = [match for line in marker_lines if (match := _BBOX.search(line))]
+        if len(matches) != len(marker_lines) or not matches:
+            raise QCExecutionError(
+                f"subtitle bbox output for {source} is incomplete or unparseable"
+            )
+        covered: set[tuple[str, float, float]] = set()
+        for match in matches:
+            pts = float(match.group("pts"))
+            active = [
+                cue
+                for cue in source_cues
+                if _at_least(pts, float(cue["local_start"]))
+                and pts < float(cue["local_end"])
+            ]
+            if not active:
+                raise QCExecutionError(
+                    f"subtitle bbox pts {pts} has no active cue in {source}"
+                )
+            x1, x2, y1, y2 = (
+                float(match.group(name)) for name in ("x1", "x2", "y1", "y2")
+            )
+            for cue in active:
+                covered.add(
+                    (str(cue["id"]), float(cue["start"]), float(cue["end"]))
+                )
+                if not (
+                    _at_least(x1, left_limit)
+                    and _at_most(x2, right_limit)
+                    and _at_least(y1, top_limit)
+                    and _at_most(y2, bottom_limit)
+                ):
+                    error = _subtitle_error(
+                        "unsafe-box",
+                        "libass caption pixels cross the configured safe area",
+                        cue,
+                    )
+                    if error not in errors:
+                        errors.append(error)
+        for cue in source_cues:
+            identity = (str(cue["id"]), float(cue["start"]), float(cue["end"]))
+            if identity not in covered:
+                raise QCExecutionError(
+                    f"subtitle bbox output did not cover cue {cue['id']} in {source}"
+                )
+    return errors
+
+
+def _inspect_subtitles(
+    spec: dict[str, object],
+    *,
+    project_dir: Path | None = None,
+    render_path: Path | None = None,
+    runner: Runner | None = None,
+) -> dict[str, object]:
     sources: list[str] = []
     cues: list[dict[str, object]] = []
     parse_errors: list[dict[str, object]] = []
+    cues_by_source: dict[str, list[dict[str, object]]] = {}
     segments = spec.get("segments")
     if not isinstance(segments, list):
         segments = []
@@ -626,11 +799,25 @@ def _inspect_subtitles(spec: dict[str, object]) -> dict[str, object]:
         )
         parsed, errors = _parse_srt(Path(caption), "captions", base)
         cues.extend(parsed)
+        cues_by_source.setdefault(caption, []).extend(parsed)
         parse_errors.extend(errors)
     errors = parse_errors + validate_subtitle_cues(
         cues,
         safe_margin_percent=QC_THRESHOLDS["subtitle_safe_margin_percent"],
     )
+    if sources:
+        if project_dir is None or render_path is None or runner is None:
+            raise QCExecutionError("subtitle bbox inspection requires QC tool context")
+        errors.extend(
+            _bbox_errors(
+                project_dir,
+                render_path,
+                spec,
+                sources,
+                cues_by_source,
+                runner,
+            )
+        )
     return {"sources": sources, "cue_count": len(cues), "errors": errors}
 
 
@@ -846,6 +1033,10 @@ def qc_render(
             "approval_sha256"
         ):
             raise QCExecutionError("render spec is not bound to the approved proposal")
+        manifest_value = _read_json_strict(project_dir / "manifest.json")
+        if not isinstance(manifest_value, dict):
+            raise QCExecutionError("project manifest root is not an object")
+        manifest = ProjectManifest.from_dict(manifest_value)
     except QCExecutionError:
         raise
     except (
@@ -857,10 +1048,31 @@ def qc_render(
     ) as exc:
         raise QCExecutionError(f"QC project inputs could not be parsed: {exc}") from exc
 
-    render_hash = file_sha256(render_path)
     allowed = _declared_effect_ranges(approved, spec)
+    if spec.get("audio_mix") != _expected_audio_mix(approved, manifest):
+        raise QCExecutionError("render spec audio mapping does not match approved proposal")
+    target = spec.get("target")
+    if not isinstance(target, dict) or Path(str(target.get("output_path"))).resolve() != render_path:
+        raise QCExecutionError("render spec output path does not match QC render")
+    spec_path = project_dir / "timeline" / "render-spec.json"
+    spec_hash = file_sha256(spec_path)
+    render_stage = _validate_render_stage(
+        project_dir,
+        render_path,
+        spec_hash,
+        str(approved["approval_sha256"]),
+    )
+    render_hash = file_sha256(render_path)
+    caption_hashes = _caption_hashes(spec)
     profile_hash = _canonical_hash(
-        {"profile": QC_PROFILE, "declared_effect_ranges": allowed}
+        {
+            "profile": QC_PROFILE,
+            "approved_sha256": approved["approval_sha256"],
+            "render_spec_sha256": spec_hash,
+            "render_stage": render_stage,
+            "caption_source_sha256": caption_hashes,
+            "declared_effect_ranges": allowed,
+        }
     )
     inputs = {"render:sha256": render_hash, "qc:profile": profile_hash}
     cached = _valid_cached_report(
@@ -990,7 +1202,12 @@ def qc_render(
 
     unexpected_black = _unexpected_ranges(black, allowed["black"])
     unexpected_freezes = _unexpected_ranges(freezes, allowed["freeze"])
-    subtitles = _inspect_subtitles(spec)
+    subtitles = _inspect_subtitles(
+        spec,
+        project_dir=project_dir,
+        render_path=render_path,
+        runner=runner,
+    )
     expected_duration = _expected_duration(spec)
     duration_drift = probe["duration_seconds"] - expected_duration
     duration_tolerance = max(

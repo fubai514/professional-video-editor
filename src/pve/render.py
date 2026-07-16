@@ -6,6 +6,7 @@ from copy import deepcopy
 from fractions import Fraction
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -84,7 +85,8 @@ def _append_segment_filters(
         f"trim=start={start}:duration={duration}",
         "setpts=PTS-STARTPTS",
     ]
-    for transform in segment.get("video_transforms", []):
+    transforms = segment.get("video_transforms", [])
+    for transform in transforms:
         if isinstance(transform, dict) and transform.get("name") == "scale":
             video_filters.append(
                 f"scale={int(transform['width'])}:{int(transform['height'])}"
@@ -98,12 +100,65 @@ def _append_segment_filters(
             "format=yuv420p",
         ]
     )
-    caption = segment.get("caption_source")
-    if isinstance(caption, str) and caption:
-        video_filters.append(f"subtitles=filename={_filter_escape(caption)}")
     video_filters.append("settb=AVTB")
     video_label = f"v{segment_index}"
-    graph.append(f"[{input_index}:v]{','.join(video_filters)}[{video_label}]")
+    timed_effects = [
+        item
+        for item in transforms
+        if isinstance(item, dict)
+        and item.get("name")
+        in {"fade-in", "fade-out", "fade-to-black", "freeze-frame"}
+    ]
+    caption = segment.get("caption_source")
+    if not timed_effects:
+        if isinstance(caption, str) and caption:
+            video_filters.append(f"subtitles=filename={_filter_escape(caption)}")
+        graph.append(f"[{input_index}:v]{','.join(video_filters)}[{video_label}]")
+    else:
+        current = f"{video_label}base"
+        graph.append(f"[{input_index}:v]{','.join(video_filters)}[{current}]")
+        freeze_index = 0
+        effect_index = 0
+        clip_duration = float(source_range["duration"])
+        frame_rate = float(target["frame_rate"])
+        for effect in timed_effects:
+            name = str(effect["name"])
+            if name == "freeze-frame":
+                time_range = effect["time_range"]
+                start_seconds = float(time_range["start"])
+                freeze_duration = float(time_range["duration"])
+                first_frame = int(round(start_seconds * frame_rate))
+                last_frame = max(
+                    first_frame,
+                    math.ceil((start_seconds + freeze_duration) * frame_rate) - 1,
+                )
+                main = f"{video_label}freeze{freeze_index}main"
+                reference = f"{video_label}freeze{freeze_index}ref"
+                output = f"{video_label}freeze{freeze_index}"
+                graph.append(f"[{current}]split=2[{main}][{reference}]")
+                graph.append(
+                    f"[{main}][{reference}]freezeframes="
+                    f"first={first_frame}:last={last_frame}:replace={first_frame}"
+                    f"[{output}]"
+                )
+                freeze_index += 1
+            else:
+                effect_duration = float(effect["duration"])
+                fade_type = "in" if name == "fade-in" else "out"
+                start_seconds = 0.0 if fade_type == "in" else clip_duration - effect_duration
+                output = f"{video_label}effect{effect_index}"
+                graph.append(
+                    f"[{current}]fade=t={fade_type}:st={_number(start_seconds)}:"
+                    f"d={_number(effect_duration)}[{output}]"
+                )
+                effect_index += 1
+            current = output
+        if isinstance(caption, str) and caption:
+            graph.append(
+                f"[{current}]subtitles=filename={_filter_escape(caption)}[{video_label}]"
+            )
+        else:
+            graph.append(f"[{current}]null[{video_label}]")
 
     audio_label = _append_audio_filter(
         graph, segment, input_index, segment_index
